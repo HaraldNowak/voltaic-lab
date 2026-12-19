@@ -1,0 +1,6 @@
+{
+  "name": "Voltaic Lab — Circuit Editor & Simulator",
+  "description": "Interactive electrical circuit schematic editor and real-time SPICE-style simulator with resistors, capacitors, inductors, transformers, BJTs, MOSFETs, vacuum tubes, LEDs, bulbs, speakers, and oscilloscope probes.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
