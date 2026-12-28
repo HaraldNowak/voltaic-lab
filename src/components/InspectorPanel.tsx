@@ -1,9 +1,10 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   CircuitComponent,
   CircuitProbe,
   ComponentParams,
   LedColor,
+  MultiSelection,
   ScopeSample,
   SimulationSnapshot,
   TubeModelId,
@@ -13,6 +14,8 @@ import {
   COMPONENT_CATALOG,
   getComponentTerminals,
   LED_VF_MAP,
+  PENTODE_PRESETS,
+  PentodeModelId,
   TUBE_PRESETS,
 } from '../engine/components';
 import { getMelodyNoteDuration } from '../engine/solver';
@@ -40,6 +43,7 @@ interface InspectorPanelProps {
   selectedComponent: CircuitComponent | null;
   selectedProbe: CircuitProbe | null;
   selectedWireId: string | null;
+  multiSelection?: MultiSelection;
   probes: CircuitProbe[];
   snapshot: SimulationSnapshot | null;
   scopeSamples: ScopeSample[];
@@ -48,9 +52,12 @@ interface InspectorPanelProps {
   simSpeed?: number;
   onUpdateComponent: (id: string, patch: Partial<CircuitComponent>) => void;
   onUpdateParams: (id: string, params: Partial<ComponentParams>) => void;
+  onSetMomentaryState?: (id: string, closed: boolean) => void;
   onRotateComponent: (id: string) => void;
   onFlipComponent: (id: string) => void;
   onDeleteItem: (kind: 'component' | 'wire' | 'probe', id: string) => void;
+  onDeleteMany?: (sel: MultiSelection) => void;
+  onClearSelection?: () => void;
   onAddCurrentProbe: (compId: string) => void;
   onUpdateProbe: (id: string, patch: Partial<CircuitProbe>) => void;
   onSelectProbe: (id: string) => void;
@@ -136,11 +143,160 @@ function computeProbeStats(samples: ScopeSample[], probeId: string) {
   };
 }
 
+const PushButtonControls: React.FC<{
+  compId: string;
+  normallyClosed: boolean;
+  closed: boolean;
+  onUpdateParams: (id: string, params: Partial<ComponentParams>) => void;
+  onSetMomentaryState?: (id: string, closed: boolean) => void;
+}> = ({ compId, normallyClosed: nc, closed, onUpdateParams, onSetMomentaryState }) => {
+  const pressed = closed !== nc;
+  const holdingRef = useRef(false);
+  const pulseTimerRef = useRef<number | null>(null);
+  const latestRef = useRef({ compId, nc, onSetMomentaryState, onUpdateParams });
+  latestRef.current = { compId, nc, onSetMomentaryState, onUpdateParams };
+
+  const applyState = (isDown: boolean) => {
+    const cur = latestRef.current;
+    const targetClosed = isDown ? !cur.nc : cur.nc;
+    if (cur.onSetMomentaryState) {
+      cur.onSetMomentaryState(cur.compId, targetClosed);
+    } else {
+      cur.onUpdateParams(cur.compId, { closed: targetClosed });
+    }
+  };
+
+  const clearPulseTimer = () => {
+    if (pulseTimerRef.current !== null) {
+      window.clearTimeout(pulseTimerRef.current);
+      pulseTimerRef.current = null;
+    }
+  };
+
+  const endHold = (e?: React.PointerEvent<HTMLButtonElement>) => {
+    if (e) {
+      try {
+        e.currentTarget.releasePointerCapture?.(e.pointerId);
+      } catch {
+        // ignore pointer capture issues
+      }
+    }
+    if (!holdingRef.current) return;
+    holdingRef.current = false;
+    applyState(false);
+  };
+
+  useEffect(() => {
+    const onRelease = () => {
+      if (!holdingRef.current) return;
+      holdingRef.current = false;
+      applyState(false);
+    };
+    window.addEventListener('blur', onRelease);
+    window.addEventListener('pointerup', onRelease);
+    window.addEventListener('pointercancel', onRelease);
+    return () => {
+      window.removeEventListener('blur', onRelease);
+      window.removeEventListener('pointerup', onRelease);
+      window.removeEventListener('pointercancel', onRelease);
+      const hadPulse = pulseTimerRef.current !== null;
+      clearPulseTimer();
+      if (holdingRef.current || hadPulse) {
+        holdingRef.current = false;
+        applyState(false);
+      }
+    };
+  }, [compId]);
+
+  return (
+    <div className="space-y-2">
+      <div className="grid grid-cols-2 gap-1.5">
+        <button
+          type="button"
+          onClick={() => {
+            clearPulseTimer();
+            holdingRef.current = false;
+            onUpdateParams(compId, { normallyClosed: false, closed: false });
+          }}
+          className={`py-1.5 px-2 rounded text-[11px] font-semibold border transition-colors ${
+            !nc
+              ? 'bg-cyan-500/15 text-cyan-600 dark:text-cyan-400 border-cyan-500/40'
+              : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-400 border-slate-300 dark:border-slate-700'
+          }`}
+        >
+          Normally Open
+        </button>
+        <button
+          type="button"
+          onClick={() => {
+            clearPulseTimer();
+            holdingRef.current = false;
+            onUpdateParams(compId, { normallyClosed: true, closed: true });
+          }}
+          className={`py-1.5 px-2 rounded text-[11px] font-semibold border transition-colors ${
+            nc
+              ? 'bg-cyan-500/15 text-cyan-600 dark:text-cyan-400 border-cyan-500/40'
+              : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-400 border-slate-300 dark:border-slate-700'
+          }`}
+        >
+          Normally Closed
+        </button>
+      </div>
+      <button
+        type="button"
+        onPointerDown={(e) => {
+          e.preventDefault();
+          clearPulseTimer();
+          holdingRef.current = true;
+          try {
+            e.currentTarget.setPointerCapture?.(e.pointerId);
+          } catch {
+            // ignore pointer capture issues
+          }
+          applyState(true);
+        }}
+        onPointerUp={endHold}
+        onPointerCancel={endHold}
+        onLostPointerCapture={() => {
+          if (holdingRef.current) {
+            holdingRef.current = false;
+            applyState(false);
+          }
+        }}
+        className={`w-full py-2 px-3 rounded text-xs font-semibold flex items-center justify-center gap-2 transition-colors select-none touch-none ${
+          pressed
+            ? 'bg-cyan-500 text-slate-950 border border-cyan-400'
+            : 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/30 hover:bg-emerald-500/25'
+        }`}
+      >
+        <Power className="w-3.5 h-3.5" />
+        <span>{pressed ? 'TRIGGERED (Release to reset)' : 'Hold to Trigger'}</span>
+      </button>
+      <button
+        type="button"
+        onClick={() => {
+          clearPulseTimer();
+          holdingRef.current = false;
+          applyState(true);
+          pulseTimerRef.current = window.setTimeout(() => {
+            pulseTimerRef.current = null;
+            applyState(false);
+          }, 120);
+        }}
+        className="w-full py-1.5 px-3 rounded text-[11px] font-medium bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 border border-slate-300 dark:border-slate-700 transition-colors"
+      >
+        Send Trigger Pulse (120 ms)
+      </button>
+    </div>
+  );
+};
+
 export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   selectedKind,
   selectedComponent,
   selectedProbe,
   selectedWireId,
+  multiSelection,
   probes,
   snapshot,
   scopeSamples,
@@ -149,14 +305,83 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   simSpeed = 1,
   onUpdateComponent,
   onUpdateParams,
+  onSetMomentaryState,
   onRotateComponent,
   onFlipComponent,
   onDeleteItem,
+  onDeleteMany,
+  onClearSelection,
   onAddCurrentProbe,
   onUpdateProbe,
   onSelectProbe,
   onClose,
 }) => {
+  // 0. Multi-Selection Summary
+  const multiCompCount = multiSelection?.componentIds.length ?? 0;
+  const multiWireCount = multiSelection?.wireIds.length ?? 0;
+  const multiProbeCount = multiSelection?.probeIds.length ?? 0;
+  const multiTotal = multiCompCount + multiWireCount + multiProbeCount;
+
+  if (multiTotal >= 2 && multiSelection) {
+    return (
+      <aside className="w-[48vw] max-w-72 lg:w-72 h-full shrink-0 flex flex-col bg-white dark:bg-[#111622] border-l border-slate-200 dark:border-slate-800 p-2.5 sm:p-4 space-y-3 sm:space-y-4 overflow-x-hidden">
+        <div className="flex items-center justify-between gap-1.5">
+          <div className="text-xs sm:text-sm font-semibold text-slate-900 dark:text-white truncate">
+            {multiTotal} Items Selected
+          </div>
+          {onClose && (
+            <button
+              onClick={onClose}
+              className="lg:hidden p-1 rounded text-slate-500 hover:text-slate-900 dark:hover:text-white shrink-0"
+              aria-label="Close Inspector"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          )}
+        </div>
+
+        <div className="grid grid-cols-3 gap-1.5 text-center font-mono">
+          <div className="bg-slate-50 dark:bg-[#0B0E14] p-2 rounded border border-slate-200/80 dark:border-slate-800">
+            <div className="text-sm font-semibold text-cyan-600 dark:text-cyan-400">{multiCompCount}</div>
+            <div className="text-[10px] text-slate-500 dark:text-slate-400">Parts</div>
+          </div>
+          <div className="bg-slate-50 dark:bg-[#0B0E14] p-2 rounded border border-slate-200/80 dark:border-slate-800">
+            <div className="text-sm font-semibold text-cyan-600 dark:text-cyan-400">{multiWireCount}</div>
+            <div className="text-[10px] text-slate-500 dark:text-slate-400">Wires</div>
+          </div>
+          <div className="bg-slate-50 dark:bg-[#0B0E14] p-2 rounded border border-slate-200/80 dark:border-slate-800">
+            <div className="text-sm font-semibold text-cyan-600 dark:text-cyan-400">{multiProbeCount}</div>
+            <div className="text-[10px] text-slate-500 dark:text-slate-400">Probes</div>
+          </div>
+        </div>
+
+        <div className="flex flex-col gap-2">
+          {onDeleteMany && (
+            <button
+              onClick={() => onDeleteMany(multiSelection)}
+              className="w-full px-3 py-2 rounded text-xs font-semibold bg-rose-500/15 text-rose-600 dark:text-rose-400 hover:bg-rose-500/25 flex items-center justify-center gap-1.5 transition-colors"
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+              <span>Delete Selected</span>
+            </button>
+          )}
+          {onClearSelection && (
+            <button
+              onClick={onClearSelection}
+              className="w-full px-3 py-1.5 rounded text-xs font-medium border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+            >
+              Clear Selection
+            </button>
+          )}
+        </div>
+
+        <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
+          Drag any selected part or wire to move the group together. Press <span className="font-mono text-slate-700 dark:text-slate-200">Delete</span> to remove, or hold <span className="font-mono text-slate-700 dark:text-slate-200">Shift</span> while clicking or lassoing to adjust the selection.
+        </p>
+      </aside>
+    );
+  }
+
   // 1. Selected Component Inspector
   if (selectedKind === 'component' && selectedComponent) {
     const comp = selectedComponent;
@@ -311,19 +536,51 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                   Waveform
                 </label>
                 <div className="grid grid-cols-2 gap-1 p-1 bg-slate-100 dark:bg-[#0B0E14] rounded">
-                  {(['sine', 'square', 'triangle', 'sawtooth', 'melody'] as WaveformType[]).map((wf) => (
+                  {(
+                    [
+                      'sine',
+                      'square',
+                      'triangle',
+                      'sawtooth',
+                      'melody',
+                      'sweep',
+                      'sweet_child',
+                    ] as WaveformType[]
+                  ).map((wf) => (
                     <button
                       key={wf}
-                      onClick={() => onUpdateParams(comp.id, { waveform: wf })}
+                      onClick={() =>
+                        onUpdateParams(
+                          comp.id,
+                          wf === 'sweep'
+                            ? {
+                                waveform: wf,
+                                sweepStartHz: p.sweepStartHz ?? 20,
+                                sweepStopHz: p.sweepStopHz ?? 20000,
+                                sweepDuration: p.sweepDuration ?? 0.5,
+                              }
+                            : { waveform: wf }
+                        )
+                      }
                       className={`py-1 text-xs rounded transition-colors ${
-                        wf === 'melody' ? 'col-span-2' : 'capitalize'
+                        wf === 'sweet_child' ? 'col-span-2' : ''
+                      } ${
+                        wf === 'melody' || wf === 'sweep' || wf === 'sweet_child'
+                          ? ''
+                          : 'capitalize'
                       } ${
                         (p.waveform ?? 'sine') === wf
                           ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-white font-medium shadow-sm'
                           : 'text-slate-500 hover:text-slate-900 dark:hover:text-slate-200'
                       }`}
                     >
-                      {wf === 'melody' ? 'Melody (Canon in D)' : wf}
+                      {wf === 'melody'
+                        ? 'Melody'
+                        : wf === 'sweep'
+                        ? 'Freq Sweep'
+                        : wf === 'sweet_child'
+                        ? "Sweet Child O' Mine"
+                        : wf}
                     </button>
                   ))}
                 </div>
@@ -351,6 +608,55 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                   <div className="font-mono text-[10px] leading-relaxed text-cyan-600 dark:text-cyan-400">
                     D5 F#4 A4 D5 · C#5 E4 A4 C#5 · B4 D4 F#4 B4 · A4 C#4 F#4 A4 · G4 B3 D4 G4 · F#4 A3 D4 F#4 · G4 B3 D4 G4 · A4 C#4 E4 A4
                   </div>
+                </div>
+              ) : (p.waveform ?? 'sine') === 'sweet_child' ? (
+                <div className="rounded border border-slate-200/80 dark:border-slate-800 bg-slate-50 dark:bg-[#0B0E14] p-2 space-y-1">
+                  <div className="text-[11px] font-medium text-slate-600 dark:text-slate-300">
+                    Sweet Child O&apos; Mine · Intro (
+                    {(() => {
+                      const noteDur = getMelodyNoteDuration(simSpeed);
+                      return noteDur >= 0.1
+                        ? `${noteDur.toFixed(2).replace(/\.?0+$/, '')} s`
+                        : `${Math.round(noteDur * 1000)} ms`;
+                    })()}{' '}
+                    / note)
+                  </div>
+                  <div className="font-mono text-[10px] leading-relaxed text-cyan-600 dark:text-cyan-400 space-y-0.5">
+                    <div>M1–2: D4 D5 A4 G4 G5 A4 F#5 A4 (×2)</div>
+                    <div>M3–4: E4 D5 A4 G4 G5 A4 F#5 A4 (×2)</div>
+                    <div>M5–6: G4 D5 A4 G4 G5 A4 F#5 A4 (×2)</div>
+                    <div>M7–8: D4 D5 A4 G4 G5 A4 F#5 A4 (×2)</div>
+                  </div>
+                </div>
+              ) : (p.waveform ?? 'sine') === 'sweep' ? (
+                <div className="space-y-2.5 rounded border border-cyan-500/25 bg-cyan-500/5 p-2">
+                  <div className="text-[10px] leading-snug text-cyan-700 dark:text-cyan-300">
+                    Logarithmic AC sweep. View the exact magnitude &amp; phase Bode plot in the Oscilloscope panel below.
+                  </div>
+                  <EngField
+                    label="Start Frequency"
+                    value={p.sweepStartHz ?? 20}
+                    unit="Hz"
+                    min={0.1}
+                    max={1e6}
+                    onChange={(v) => onUpdateParams(comp.id, { sweepStartHz: v })}
+                  />
+                  <EngField
+                    label="Stop Frequency"
+                    value={p.sweepStopHz ?? 20000}
+                    unit="Hz"
+                    min={1}
+                    max={1e7}
+                    onChange={(v) => onUpdateParams(comp.id, { sweepStopHz: v })}
+                  />
+                  <EngField
+                    label="Sweep Period"
+                    value={p.sweepDuration ?? 0.5}
+                    unit="s"
+                    min={0.01}
+                    max={10}
+                    onChange={(v) => onUpdateParams(comp.id, { sweepDuration: v })}
+                  />
                 </div>
               ) : (
                 <EngField
@@ -444,39 +750,68 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
             </>
           )}
 
-          {comp.type === 'potentiometer' && (
-            <>
-              <EngField
-                label="Total Resistance"
-                value={p.resistance ?? 10000}
-                unit="Ω"
-                min={1}
-                max={1e8}
-                onChange={(v) => onUpdateParams(comp.id, { resistance: v })}
-              />
-              <div>
-                <div className="flex items-center justify-between text-[11px] mb-1">
-                  <span className="text-slate-500 dark:text-slate-400">Wiper Position</span>
-                  <span className="font-mono text-cyan-600 dark:text-cyan-400 font-semibold">
-                    {Math.round((p.wiper ?? 0.5) * 100)}%
-                  </span>
-                </div>
-                <input
-                  type="range"
-                  min={0.01}
-                  max={0.99}
-                  step={0.01}
-                  value={p.wiper ?? 0.5}
-                  onChange={(e) => onUpdateParams(comp.id, { wiper: parseFloat(e.target.value) })}
-                  className="w-full accent-cyan-500"
+          {comp.type === 'potentiometer' && (() => {
+            const terms = getComponentTerminals(comp);
+            const termA = terms[0];
+            const termB = terms[1];
+            const isVertical = Math.abs(termA.y - termB.y) > Math.abs(termA.x - termB.x);
+            // Invert slider mapping so dragging right ALWAYS moves the wiper UP (vertical) or RIGHT (horizontal)
+            const invertSlider = isVertical ? termA.y < termB.y : termA.x > termB.x;
+            const rawWiper = p.wiper ?? 0.5;
+            const sliderVal = invertSlider ? 1 - rawWiper : rawWiper;
+            const leftLabel = isVertical
+              ? invertSlider
+                ? 'Bottom (Pin B)'
+                : 'Bottom (Pin A)'
+              : invertSlider
+              ? 'Left (Pin B)'
+              : 'Left (Pin A)';
+            const rightLabel = isVertical
+              ? invertSlider
+                ? 'Top (Pin A)'
+                : 'Top (Pin B)'
+              : invertSlider
+              ? 'Right (Pin A)'
+              : 'Right (Pin B)';
+
+            return (
+              <>
+                <EngField
+                  label="Total Resistance"
+                  value={p.resistance ?? 10000}
+                  unit="Ω"
+                  min={1}
+                  max={1e8}
+                  onChange={(v) => onUpdateParams(comp.id, { resistance: v })}
                 />
-                <div className="flex justify-between text-[10px] font-mono text-slate-400 mt-0.5">
-                  <span>Pin A (0%)</span>
-                  <span>Pin B (100%)</span>
+                <div>
+                  <div className="flex items-center justify-between text-[11px] mb-1">
+                    <span className="text-slate-500 dark:text-slate-400">Wiper Position</span>
+                    <span className="font-mono text-cyan-600 dark:text-cyan-400 font-semibold">
+                      {Math.round(sliderVal * 100)}%
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    min={0.01}
+                    max={0.99}
+                    step={0.01}
+                    value={sliderVal}
+                    onChange={(e) => {
+                      const nextSlider = parseFloat(e.target.value);
+                      const nextWiper = invertSlider ? 1 - nextSlider : nextSlider;
+                      onUpdateParams(comp.id, { wiper: Math.round(nextWiper * 100) / 100 });
+                    }}
+                    className="w-full accent-cyan-500"
+                  />
+                  <div className="flex justify-between text-[10px] font-mono text-slate-400 mt-0.5">
+                    <span>{leftLabel}</span>
+                    <span>{rightLabel}</span>
+                  </div>
                 </div>
-              </div>
-            </>
-          )}
+              </>
+            );
+          })()}
 
           {comp.type === 'capacitor' && (
             <>
@@ -665,6 +1000,16 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
             </button>
           )}
 
+          {comp.type === 'push_button' && (
+            <PushButtonControls
+              compId={comp.id}
+              normallyClosed={Boolean(p.normallyClosed)}
+              closed={p.closed ?? Boolean(p.normallyClosed)}
+              onUpdateParams={onUpdateParams}
+              onSetMomentaryState={onSetMomentaryState}
+            />
+          )}
+
           {(comp.type === 'bjt_npn' || comp.type === 'bjt_pnp') && (
             <>
               <EngField
@@ -772,6 +1117,134 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                 min={50}
                 max={5000}
                 onChange={(v) => onUpdateParams(comp.id, { tubeModel: 'custom', korenKg1: v })}
+              />
+            </>
+          )}
+
+          {comp.type === 'pentode' && (
+            <>
+              <div>
+                <label className="block text-[11px] font-medium text-slate-500 dark:text-slate-400 mb-1">
+                  Pentode / Beam Power Model
+                </label>
+                <select
+                  value={p.tubeModel ?? 'EL34'}
+                  onChange={(e) => {
+                    const model = e.target.value as TubeModelId;
+                    if (model === 'custom') {
+                      onUpdateParams(comp.id, { tubeModel: 'custom' });
+                    } else if (model in PENTODE_PRESETS) {
+                      const preset = PENTODE_PRESETS[model as PentodeModelId];
+                      onUpdateParams(comp.id, {
+                        tubeModel: model,
+                        mu: preset.mu,
+                        korenKp: preset.korenKp,
+                        korenKvb: preset.korenKvb,
+                        korenKg1: preset.korenKg1,
+                        korenKg2: preset.korenKg2,
+                        korenEx: preset.korenEx,
+                      });
+                    }
+                  }}
+                  className="w-full px-2.5 py-1.5 text-xs bg-slate-50 dark:bg-[#0B0E14] border border-slate-200 dark:border-slate-800 rounded text-slate-900 dark:text-slate-100 focus:outline-none focus:border-cyan-500"
+                >
+                  <option value="EL34">EL34 Power Pentode</option>
+                  <option value="6L6">6L6GC Beam Power Pentode</option>
+                  <option value="EL84">EL84 (6BQ5) Power Pentode</option>
+                  <option value="6V6GT">6V6GT Beam Power Pentode</option>
+                  <option value="EF86">EF86 Audio Preamp Pentode</option>
+                  <option value="custom">Custom Koren Parameters</option>
+                </select>
+                <div className="mt-1 text-[10px] text-slate-500 dark:text-slate-400">
+                  Suppressor grid (G3) is tied internally to cathode (K).
+                </div>
+              </div>
+              <EngField
+                label="Screen Mu (μ)"
+                value={p.mu ?? 11}
+                unit=""
+                min={2}
+                max={200}
+                onChange={(v) => onUpdateParams(comp.id, { tubeModel: 'custom', mu: v })}
+              />
+              <EngField
+                label="Koren Kp"
+                value={p.korenKp ?? 60}
+                unit=""
+                min={5}
+                max={3000}
+                onChange={(v) => onUpdateParams(comp.id, { tubeModel: 'custom', korenKp: v })}
+              />
+              <EngField
+                label="Koren Kg1 (Plate)"
+                value={p.korenKg1 ?? 650}
+                unit=""
+                min={50}
+                max={5000}
+                onChange={(v) => onUpdateParams(comp.id, { tubeModel: 'custom', korenKg1: v })}
+              />
+              <EngField
+                label="Koren Kg2 (Screen)"
+                value={p.korenKg2 ?? 2700}
+                unit=""
+                min={50}
+                max={20000}
+                onChange={(v) => onUpdateParams(comp.id, { tubeModel: 'custom', korenKg2: v })}
+              />
+              <EngField
+                label="Knee Voltage (Kvb)"
+                value={p.korenKvb ?? 24}
+                unit="V"
+                min={1}
+                max={500}
+                onChange={(v) => onUpdateParams(comp.id, { tubeModel: 'custom', korenKvb: v })}
+              />
+            </>
+          )}
+
+          {comp.type === 'opamp' && (
+            <>
+              <EngField
+                label="Open-Loop Gain (Aol)"
+                value={p.openLoopGain ?? 1e5}
+                unit=""
+                min={10}
+                max={1e7}
+                onChange={(v) => onUpdateParams(comp.id, { openLoopGain: v })}
+              />
+              <div className="grid grid-cols-2 gap-1.5">
+                <EngField
+                  label="Rail V+"
+                  value={p.railPos ?? 15}
+                  unit="V"
+                  min={-1000}
+                  max={1000}
+                  onChange={(v) => onUpdateParams(comp.id, { railPos: v })}
+                />
+                <EngField
+                  label="Rail V-"
+                  value={p.railNeg ?? -15}
+                  unit="V"
+                  min={-1000}
+                  max={1000}
+                  onChange={(v) => onUpdateParams(comp.id, { railNeg: v })}
+                />
+              </div>
+              <EngField
+                label="Output Impedance (Rout)"
+                value={p.outputResistance ?? 50}
+                unit="Ω"
+                min={1}
+                max={1e5}
+                onChange={(v) => onUpdateParams(comp.id, { outputResistance: v })}
+              />
+              <EngField
+                label="Input Impedance (Rin)"
+                value={p.inputImpedance ?? 1e7}
+                unit="Ω"
+                min={1e3}
+                max={1e11}
+                onChange={(v) => onUpdateParams(comp.id, { inputImpedance: v })}
               />
             </>
           )}

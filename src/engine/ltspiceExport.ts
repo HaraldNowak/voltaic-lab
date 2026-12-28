@@ -86,6 +86,10 @@ function formatAcWaveformValue(comp: CircuitComponent): string {
       return `PULSE(${formatSpiceNum(dcOffset - amp)} ${formatSpiceNum(dcOffset + amp)} 0 ${formatSpiceNum(period)} 1n 1n ${formatSpiceNum(period)})`;
     case 'melody':
       return `SINE(${formatSpiceNum(dcOffset)} ${formatSpiceNum(amp)} 587.33 0 0 ${formatSpiceNum(phase)})`;
+    case 'sweet_child':
+      return `SINE(${formatSpiceNum(dcOffset)} ${formatSpiceNum(amp)} 293.66 0 0 ${formatSpiceNum(phase)})`;
+    case 'sweep':
+      return `SINE(${formatSpiceNum(dcOffset)} ${formatSpiceNum(amp)} ${formatSpiceNum(Math.max(0.1, comp.params.sweepStartHz ?? 20))}) AC ${formatSpiceNum(amp)}`;
   }
 }
 
@@ -194,6 +198,79 @@ function buildSpiceDefinitions(components: CircuitComponent[]): SpiceDefinitions
         subckts.set(subName, lines);
       }
       compModelNames.set(c.id, subName);
+    } else if (c.type === 'pentode') {
+      const tubeModel = p.tubeModel ?? 'EL34';
+      const mu = Math.max(1, p.mu ?? 11);
+      const kp = Math.max(1, p.korenKp ?? 60);
+      const kvb = Math.max(1, p.korenKvb ?? 24);
+      const kg1 = Math.max(1, p.korenKg1 ?? 650);
+      const kg2 = Math.max(1, p.korenKg2 ?? 2700);
+      const ex = Math.max(0.5, p.korenEx ?? 1.35);
+      const sig = `PENTODE:${mu}:${kp}:${kvb}:${kg1}:${kg2}:${ex}`;
+
+      let subName = tubeSigToName.get(sig);
+      if (!subName) {
+        const cleanTube = tubeModel
+          .trim()
+          .replace(/[^A-Za-z0-9_]/g, '_')
+          .replace(/_+/g, '_')
+          .replace(/^_+|_+$/g, '');
+        const baseName =
+          tubeModel === 'custom' || !cleanTube
+            ? `PENTODE_CUSTOM_${customTubeIdx++}`
+            : `PENTODE_${cleanTube}`;
+        subName = baseName;
+        let idx = 2;
+        while (subckts.has(subName)) {
+          subName = `${baseName}_${idx++}`;
+        }
+        tubeSigToName.set(sig, subName);
+
+        const innerExpr = `${kp}*(1/${mu}+V(G1,K)/MAX(V(G2,K),1))`;
+        const lines = [
+          `.subckt ${subName} P G2 G1 K`,
+          `B_E1 N_E1 0 V=MAX(V(G2,K),0)/${kp}*IF((${innerExpr})>40,(${innerExpr}),LN(1+EXP(${innerExpr})))`,
+          `R_E1 N_E1 0 1G`,
+          `B_IP P K I=IF(V(N_E1)>0,(MAX(V(N_E1),0)**${ex})/${kg1}*ATAN(MAX(V(P,K),0)/${kvb}),0)`,
+          `B_IG2 G2 K I=IF(V(N_E1)>0,((MAX(V(N_E1),0)**${ex})/${kg2})*(1.6-0.6*(2/PI)*ATAN(MAX(V(P,K),0)/${kvb})),0)`,
+          `R_PK P K 1G`,
+          `R_G2K G2 K 1G`,
+          `D_GK G1 K D_GRID_${subName}`,
+          `.model D_GRID_${subName} D(IS=1E-4 N=3.868)`,
+          `.ends ${subName}`,
+        ];
+        subckts.set(subName, lines);
+      }
+      compModelNames.set(c.id, subName);
+    } else if (c.type === 'opamp') {
+      const aol = Math.max(10, p.openLoopGain ?? 1e5);
+      const railPos = p.railPos ?? 15;
+      const railNeg = p.railNeg ?? -15;
+      const rOut = Math.max(1, p.outputResistance ?? 50);
+      const rIn = Math.max(1e3, p.inputImpedance ?? 1e7);
+      const vMin = Math.min(railNeg, railPos - 0.2);
+      const vMax = Math.max(railPos, vMin + 0.2);
+      const vMid = 0.5 * (vMax + vMin);
+      const vHalf = 0.5 * (vMax - vMin);
+      const sig = `OPAMP:${aol}:${vMin}:${vMax}:${rOut}:${rIn}`;
+
+      let subName = tubeSigToName.get(sig);
+      if (!subName) {
+        let idx = 1;
+        subName = `OPAMP_GENERIC`;
+        while (subckts.has(subName)) {
+          subName = `OPAMP_GENERIC_${++idx}`;
+        }
+        tubeSigToName.set(sig, subName);
+        subckts.set(subName, [
+          `.subckt ${subName} INP INM OUT`,
+          `R_IN INP INM ${formatSpiceNum(rIn)}`,
+          `B_OUT N_INT 0 V=${vMid}+${vHalf}*TANH((${aol}*V(INP,INM)-(${vMid}))/${vHalf})`,
+          `R_OUT N_INT OUT ${formatSpiceNum(rOut)}`,
+          `.ends ${subName}`,
+        ]);
+      }
+      compModelNames.set(c.id, subName);
     }
   }
 
@@ -274,6 +351,9 @@ const LTSPICE_PINS: Record<string, Point[]> = {
   pmos: [{ x: 0, y: 80 }, { x: 48, y: 0 }, { x: 48, y: 96 }],
   // Ordered [G, P, K] to match Voltaic Lab terminals
   'Misc\\triode': [{ x: -48, y: 0 }, { x: 0, y: -48 }, { x: -32, y: 48 }],
+  'Misc\\tetrode': [{ x: -48, y: 0 }, { x: 0, y: -48 }, { x: -32, y: 48 }, { x: 48, y: 0 }],
+  // Ordered [IN+, IN-, OUT] to match Voltaic Lab terminals
+  'Opamps\\opamp': [{ x: -32, y: 80 }, { x: -32, y: 48 }, { x: 32, y: 64 }],
 };
 
 function findBestPlacement(
@@ -575,9 +655,11 @@ export function exportToLtspiceAsc(doc: CircuitDocument): string {
         break;
       }
 
-      case 'switch': {
+      case 'switch':
+      case 'push_button': {
         const inst = allocName(c.label, 'R');
-        const closed = c.params.closed ?? true;
+        const defaultClosed = c.type === 'push_button' ? Boolean(c.params.normallyClosed) : true;
+        const closed = c.params.closed ?? defaultClosed;
         emitSymbol('res', terms, inst, closed ? '1m' : '1G');
         break;
       }
@@ -614,6 +696,28 @@ export function exportToLtspiceAsc(doc: CircuitDocument): string {
         emitSymbol('Misc\\triode', terms, inst, subName, {
           prefix: 'X',
           stubModes: isVertGrid ? [false, false, false] : [true, true, true],
+        });
+        break;
+      }
+
+      case 'pentode': {
+        // Voltaic terminals: [G1, G2, P, K] -> LTspice tetrode order: [G1, P, K, G2]
+        const inst = allocName(c.label, 'X');
+        const subName = defs.compModelNames.get(c.id) ?? 'PENTODE_EL34';
+        const mappedTerms = [terms[0], terms[2], terms[3], terms[1]];
+        emitSymbol('Misc\\tetrode', mappedTerms, inst, subName, {
+          prefix: 'X',
+          stubModes: [true, true, true, true],
+        });
+        break;
+      }
+
+      case 'opamp': {
+        const inst = allocName(c.label, 'X');
+        const subName = defs.compModelNames.get(c.id) ?? 'OPAMP_GENERIC';
+        emitSymbol('Opamps\\opamp', terms, inst, subName, {
+          prefix: 'X',
+          stubModes: [true, true, true],
         });
         break;
       }
@@ -823,10 +927,16 @@ export function exportToLtspiceCir(doc: CircuitDocument): string {
         break;
       }
 
-      case 'switch': {
+      case 'switch':
+      case 'push_button': {
         const inst = allocName(c.label, 'R');
-        const closed = c.params.closed ?? true;
-        lines.push(`${inst} ${nodes[0]} ${nodes[1]} ${closed ? '1m' : '1G'} ; Switch (${closed ? 'closed' : 'open'})`);
+        const defaultClosed = c.type === 'push_button' ? Boolean(c.params.normallyClosed) : true;
+        const closed = c.params.closed ?? defaultClosed;
+        const kind =
+          c.type === 'push_button'
+            ? `Momentary button ${c.params.normallyClosed ? 'NC' : 'NO'}`
+            : 'Switch';
+        lines.push(`${inst} ${nodes[0]} ${nodes[1]} ${closed ? '1m' : '1G'} ; ${kind} (${closed ? 'closed' : 'open'})`);
         break;
       }
 
@@ -853,6 +963,22 @@ export function exportToLtspiceCir(doc: CircuitDocument): string {
         const inst = allocName(c.label, 'X');
         const subName = defs.compModelNames.get(c.id) ?? 'TUBE_12AX7';
         lines.push(`${inst} ${nodes[1]} ${nodes[0]} ${nodes[2]} ${subName}`);
+        break;
+      }
+
+      case 'pentode': {
+        // Subckt Xxxx Plate Screen Grid1 Cathode SubcktName (Voltaic terminals: [G1, G2, P, K])
+        const inst = allocName(c.label, 'X');
+        const subName = defs.compModelNames.get(c.id) ?? 'PENTODE_EL34';
+        lines.push(`${inst} ${nodes[2]} ${nodes[1]} ${nodes[0]} ${nodes[3]} ${subName}`);
+        break;
+      }
+
+      case 'opamp': {
+        // Subckt Xxxx IN+ IN- OUT SubcktName
+        const inst = allocName(c.label, 'X');
+        const subName = defs.compModelNames.get(c.id) ?? 'OPAMP_GENERIC';
+        lines.push(`${inst} ${nodes[0]} ${nodes[1]} ${nodes[2]} ${subName}`);
         break;
       }
     }

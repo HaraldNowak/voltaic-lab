@@ -1,11 +1,11 @@
-import {
+import type {
   CircuitComponent,
   ComponentParams,
   ComponentType,
   LedColor,
   TerminalDef,
   TubeModelId,
-} from '../types/circuit';
+} from '../types/circuit.ts';
 
 export const GRID_SIZE = 20;
 
@@ -30,9 +30,12 @@ export interface ComponentCatalogItem {
   defaultParams: ComponentParams;
 }
 
+export type TriodeModelId = '12AX7' | '12AY7' | '6SN7' | '6L6' | 'EL34';
+export type PentodeModelId = 'EL34' | '6L6' | 'EL84' | '6V6GT' | 'EF86';
+
 export const TUBE_PRESETS: Record<
   Exclude<TubeModelId, 'custom'>,
-  { name: string; mu: number; korenKp: number; korenKvb: number; korenKg1: number; korenEx: number }
+  { name: string; mu: number; korenKp: number; korenKvb: number; korenKg1: number; korenEx: number; korenKg2?: number }
 > = {
   '12AX7': {
     name: '12AX7 High-Gain Preamp Triode',
@@ -74,6 +77,84 @@ export const TUBE_PRESETS: Record<
     korenKg1: 220,
     korenEx: 1.35,
   },
+  EL84: {
+    name: 'EL84 (6BQ5) Power Pentode',
+    mu: 19,
+    korenKp: 95,
+    korenKvb: 18,
+    korenKg1: 460,
+    korenKg2: 2400,
+    korenEx: 1.35,
+  },
+  '6V6GT': {
+    name: '6V6GT Beam Power Pentode',
+    mu: 10.2,
+    korenKp: 55,
+    korenKvb: 22,
+    korenKg1: 960,
+    korenKg2: 6100,
+    korenEx: 1.35,
+  },
+  EF86: {
+    name: 'EF86 Small-Signal Audio Pentode',
+    mu: 38,
+    korenKp: 300,
+    korenKvb: 25,
+    korenKg1: 1400,
+    korenKg2: 3500,
+    korenEx: 1.4,
+  },
+};
+
+export const PENTODE_PRESETS: Record<
+  PentodeModelId,
+  { name: string; mu: number; korenKp: number; korenKvb: number; korenKg1: number; korenKg2: number; korenEx: number }
+> = {
+  EL34: {
+    name: 'EL34 Power Pentode',
+    mu: 11,
+    korenKp: 60,
+    korenKvb: 24,
+    korenKg1: 650,
+    korenKg2: 2700,
+    korenEx: 1.35,
+  },
+  '6L6': {
+    name: '6L6GC Beam Power Pentode',
+    mu: 8.5,
+    korenKp: 48,
+    korenKvb: 18,
+    korenKg1: 890,
+    korenKg2: 8100,
+    korenEx: 1.35,
+  },
+  EL84: {
+    name: 'EL84 (6BQ5) Power Pentode',
+    mu: 19,
+    korenKp: 95,
+    korenKvb: 18,
+    korenKg1: 460,
+    korenKg2: 2400,
+    korenEx: 1.35,
+  },
+  '6V6GT': {
+    name: '6V6GT Beam Power Pentode',
+    mu: 10.2,
+    korenKp: 55,
+    korenKvb: 22,
+    korenKg1: 960,
+    korenKg2: 6100,
+    korenEx: 1.35,
+  },
+  EF86: {
+    name: 'EF86 Small-Signal Audio Pentode',
+    mu: 38,
+    korenKp: 300,
+    korenKvb: 25,
+    korenKg1: 1400,
+    korenKg2: 3500,
+    korenEx: 1.4,
+  },
 };
 
 export const LED_VF_MAP: Record<LedColor, number> = {
@@ -114,7 +195,7 @@ export const COMPONENT_CATALOG: Record<ComponentType, ComponentCatalogItem> = {
     shortName: 'AC',
     category: 'Sources & Ground',
     prefix: 'V',
-    description: 'Sine, square, triangle, sawtooth, or Canon in D melody generator',
+    description: "Sine, square, triangle, sawtooth, melody (Canon / Sweet Child), or sweep generator",
     terminals: [
       { name: '+', lx: -40, ly: 0 },
       { name: '-', lx: 40, ly: 0 },
@@ -126,6 +207,9 @@ export const COMPONENT_CATALOG: Record<ComponentType, ComponentCatalogItem> = {
       phase: 0,
       waveform: 'sine',
       noisePercent: 1,
+      sweepStartHz: 20,
+      sweepStopHz: 20000,
+      sweepDuration: 0.5,
     },
   },
   resistor: {
@@ -286,6 +370,49 @@ export const COMPONENT_CATALOG: Record<ComponentType, ComponentCatalogItem> = {
       korenEx: 1.4,
     },
   },
+  pentode: {
+    type: 'pentode',
+    name: 'Vacuum Pentode Tube',
+    shortName: 'PENT',
+    category: 'Semiconductors & Tubes',
+    prefix: 'V',
+    description: 'Thermionic pentode / beam power tube (Koren model, e.g. EL34, 6L6, EL84)',
+    terminals: [
+      { name: 'G1', lx: -40, ly: 0 },
+      { name: 'G2', lx: 40, ly: 0 },
+      { name: 'P', lx: 0, ly: -40 },
+      { name: 'K', lx: 0, ly: 40 },
+    ],
+    defaultParams: {
+      tubeModel: 'EL34',
+      mu: 11,
+      korenKp: 60,
+      korenKvb: 24,
+      korenKg1: 650,
+      korenKg2: 2700,
+      korenEx: 1.35,
+    },
+  },
+  opamp: {
+    type: 'opamp',
+    name: 'Generic Op-Amp',
+    shortName: 'OPAMP',
+    category: 'Semiconductors & Tubes',
+    prefix: 'U',
+    description: 'Idealized operational amplifier with configurable gain and supply rails',
+    terminals: [
+      { name: 'IN+', lx: -40, ly: -20 },
+      { name: 'IN-', lx: -40, ly: 20 },
+      { name: 'OUT', lx: 40, ly: 0 },
+    ],
+    defaultParams: {
+      openLoopGain: 1e5,
+      railPos: 15,
+      railNeg: -15,
+      outputResistance: 50,
+      inputImpedance: 1e7,
+    },
+  },
   led: {
     type: 'led',
     name: 'LED',
@@ -337,6 +464,19 @@ export const COMPONENT_CATALOG: Record<ComponentType, ComponentCatalogItem> = {
       { name: '2', lx: 40, ly: 0 },
     ],
     defaultParams: { closed: true },
+  },
+  push_button: {
+    type: 'push_button',
+    name: 'Momentary Button',
+    shortName: 'BTN',
+    category: 'Loads & Controls',
+    prefix: 'SW',
+    description: 'Hold on canvas to momentarily trigger flip-flops or pulses (NO or NC)',
+    terminals: [
+      { name: '1', lx: -40, ly: 0 },
+      { name: '2', lx: 40, ly: 0 },
+    ],
+    defaultParams: { closed: false, normallyClosed: false },
   },
 };
 

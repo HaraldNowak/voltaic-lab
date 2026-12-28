@@ -14,6 +14,7 @@ interface SymbolProps {
   hovered?: boolean;
   showLabels?: boolean;
   onToggleSwitch?: (id: string) => void;
+  canTriggerPushButton?: boolean;
 }
 
 const LED_HEX: Record<LedColor, string> = {
@@ -30,6 +31,12 @@ export function getComponentValueText(comp: CircuitComponent): string {
     case 'dc_source':
       return `${(p.voltage ?? 9).toFixed(1)}V`;
     case 'ac_source':
+      if (p.waveform === 'sweep') {
+        return `${(p.voltage ?? 5).toFixed(1)}V · ${formatEng(p.sweepStartHz ?? 20, 'Hz', 0)}–${formatEng(p.sweepStopHz ?? 20000, 'Hz', 0)}`;
+      }
+      if (p.waveform === 'sweet_child') {
+        return `${(p.voltage ?? 5).toFixed(1)}V · Sweet Child`;
+      }
       return `${(p.voltage ?? 5).toFixed(1)}V · ${formatEng(p.frequency ?? 60, 'Hz', 0)}`;
     case 'resistor':
       return formatEng(p.resistance ?? 1000, 'Ω', 1);
@@ -43,6 +50,8 @@ export function getComponentValueText(comp: CircuitComponent): string {
       return `1:${(p.turnsRatio ?? 0.5).toFixed(2)}`;
     case 'triode':
       return p.tubeModel && p.tubeModel !== 'custom' ? p.tubeModel : `μ=${p.mu ?? 100}`;
+    case 'pentode':
+      return p.tubeModel && p.tubeModel !== 'custom' ? p.tubeModel : `PENT μ=${p.mu ?? 11}`;
     case 'bjt_npn':
       return `NPN β=${p.beta ?? 150}`;
     case 'bjt_pnp':
@@ -51,6 +60,14 @@ export function getComponentValueText(comp: CircuitComponent): string {
       return `NMOS`;
     case 'mosfet_p':
       return `PMOS`;
+    case 'opamp': {
+      const aol = p.openLoopGain ?? 1e5;
+      const aolStr = aol >= 1e6 ? `${+(aol / 1e6).toFixed(1)}M` : aol >= 1e3 ? `${+(aol / 1e3).toFixed(0)}k` : `${Math.round(aol)}`;
+      const rp = p.railPos ?? 15;
+      const rn = p.railNeg ?? -15;
+      const railStr = rp === -rn ? `±${rp}V` : `${rn}..+${rp}V`;
+      return `A=${aolStr} ${railStr}`;
+    }
     case 'led':
       return `${(p.ledColor ?? 'red').toUpperCase()}`;
     case 'bulb':
@@ -59,6 +76,13 @@ export function getComponentValueText(comp: CircuitComponent): string {
       return `${p.impedance ?? 8}Ω`;
     case 'switch':
       return p.closed ? 'CLOSED' : 'OPEN';
+    case 'push_button': {
+      const nc = Boolean(p.normallyClosed);
+      const closed = p.closed ?? nc;
+      const pressed = closed !== nc;
+      if (pressed) return nc ? 'NC · OPEN' : 'NO · ON';
+      return nc ? 'NC' : 'NO';
+    }
     default:
       return '';
   }
@@ -284,6 +308,33 @@ export const SchematicSymbolBody: React.FC<{
       );
     }
 
+    case 'push_button': {
+      const nc = Boolean(params.normallyClosed);
+      const closed = params.closed ?? nc;
+      const pressed = closed !== nc;
+      // Bridge sits above contacts (NO) or just under contacts (NC) and drops down when pressed
+      const bridgeY = nc ? (pressed ? 9 : 2.5) : pressed ? -2 : -9;
+      const capY = pressed ? -12 : -18;
+      const accent = pressed ? '#06b6d4' : strokeColor;
+      return (
+        <g stroke={strokeColor} strokeWidth={1.8} strokeLinecap="round" fill="none">
+          <line x1={-40} y1={0} x2={-15} y2={0} />
+          <line x1={15} y1={0} x2={40} y2={0} />
+          <circle cx={-15} cy={0} r={2.5} fill={pressed ? '#06b6d4' : strokeColor} stroke={accent} />
+          <circle cx={15} cy={0} r={2.5} fill={pressed ? '#06b6d4' : strokeColor} stroke={accent} />
+          {pressed && (
+            <circle cx={0} cy={-4} r={14} fill="rgba(6, 182, 212, 0.14)" stroke="none" />
+          )}
+          {/* Movable contact bridge */}
+          <line x1={-16} y1={bridgeY} x2={16} y2={bridgeY} stroke={accent} strokeWidth={2.3} />
+          {/* Vertical plunger stem */}
+          <line x1={0} y1={bridgeY} x2={0} y2={capY} stroke={accent} strokeWidth={1.7} />
+          {/* Pushbutton top cap */}
+          <line x1={-9} y1={capY} x2={9} y2={capY} stroke={accent} strokeWidth={2.6} />
+        </g>
+      );
+    }
+
     case 'bjt_npn':
     case 'bjt_pnp': {
       const isNpn = type === 'bjt_npn';
@@ -371,6 +422,73 @@ export const SchematicSymbolBody: React.FC<{
         </g>
       );
     }
+    case 'pentode': {
+      const heaterGlow = glow > 0.05 ? Math.min(1, glow) : 0.2;
+      return (
+        <g stroke={strokeColor} strokeWidth={1.7} strokeLinecap="round" strokeLinejoin="round" fill="none">
+          {/* Warm vacuum filament aura */}
+          <circle
+            cx={0}
+            cy={0}
+            r={22}
+            fill="#F97316"
+            opacity={heaterGlow * 0.24}
+            stroke="none"
+          />
+          {/* Glass tube envelope */}
+          <circle cx={0} cy={0} r={22} strokeWidth={1.6} />
+          {/* Plate (Anode) */}
+          <line x1={0} y1={-40} x2={0} y2={-13} />
+          <line x1={-10} y1={-13} x2={10} y2={-13} strokeWidth={2.4} />
+          {/* Suppressor Grid G3 (dashed, tied internally to Cathode) */}
+          <line x1={-10} y1={-7} x2={-5} y2={-7} strokeWidth={1.5} />
+          <line x1={-2.5} y1={-7} x2={2.5} y2={-7} strokeWidth={1.5} />
+          <line x1={5} y1={-7} x2={10} y2={-7} strokeWidth={1.5} />
+          <polyline points="10,-7 14,-7 14,11 9,11" strokeWidth={1.2} />
+          {/* Screen Grid G2 (dashed, right terminal) */}
+          <line x1={40} y1={0} x2={11} y2={0} />
+          <line x1={11} y1={0} x2={11} y2={-1} />
+          <line x1={-10} y1={-1} x2={-5} y2={-1} strokeWidth={1.6} />
+          <line x1={-2.5} y1={-1} x2={2.5} y2={-1} strokeWidth={1.6} />
+          <line x1={5} y1={-1} x2={11} y2={-1} strokeWidth={1.6} />
+          {/* Control Grid G1 (dashed, left terminal) */}
+          <line x1={-40} y1={0} x2={-12} y2={0} />
+          <line x1={-12} y1={0} x2={-12} y2={5} />
+          <line x1={-12} y1={5} x2={-5} y2={5} strokeWidth={1.9} />
+          <line x1={-2.5} y1={5} x2={2.5} y2={5} strokeWidth={1.9} />
+          <line x1={5} y1={5} x2={10} y2={5} strokeWidth={1.9} />
+          {/* Cathode + heater filament */}
+          <polyline points="-9,13 -6,10 6,10 9,13" strokeWidth={2} />
+          <line x1={0} y1={10} x2={0} y2={40} />
+          <path
+            d="M -5 17 Q 0 12 5 17"
+            stroke="#FB923C"
+            strokeWidth={1.6}
+            opacity={0.45 + heaterGlow * 0.55}
+          />
+        </g>
+      );
+    }
+    case 'opamp':
+      return (
+        <g stroke={strokeColor} strokeWidth={1.8} strokeLinecap="round" strokeLinejoin="round" fill="none">
+          {/* Input leads: IN+ top (-40,-20), IN- bottom (-40,20) */}
+          <line x1={-40} y1={-20} x2={-20} y2={-20} />
+          <line x1={-40} y1={20} x2={-20} y2={20} />
+          {/* Output lead: OUT right (40,0) */}
+          <line x1={24} y1={0} x2={40} y2={0} />
+          {/* Triangle body */}
+          <polygon
+            points="-20,-30 -20,30 24,0"
+            className="fill-white/5 dark:fill-slate-900/70"
+          />
+          {/* Non-inverting (+) mark */}
+          <line x1={-15} y1={-14} x2={-8} y2={-14} strokeWidth={1.5} />
+          <line x1={-11.5} y1={-17.5} x2={-11.5} y2={-10.5} strokeWidth={1.5} />
+          {/* Inverting (-) mark */}
+          <line x1={-15} y1={14} x2={-8} y2={14} strokeWidth={1.5} />
+        </g>
+      );
   }
 };
 
@@ -381,6 +499,7 @@ export const SchematicSymbol: React.FC<SymbolProps> = ({
   hovered,
   showLabels = true,
   onToggleSwitch,
+  canTriggerPushButton,
 }) => {
   const { x, y, rotation, flipX, type, label, params } = component;
   const transform = `translate(${x}, ${y}) rotate(${rotation}) ${flipX ? 'scale(-1, 1)' : ''}`;
@@ -451,6 +570,9 @@ export const SchematicSymbol: React.FC<SymbolProps> = ({
               onToggleSwitch(component.id);
             }}
           />
+        )}
+        {type === 'push_button' && canTriggerPushButton && (
+          <circle cx={0} cy={-6} r={16} fill="transparent" className="cursor-pointer" />
         )}
       </g>
 

@@ -12,15 +12,27 @@ export type ComponentType =
   | 'bulb'
   | 'speaker'
   | 'switch'
+  | 'push_button'
   | 'bjt_npn'
   | 'bjt_pnp'
   | 'mosfet_n'
   | 'mosfet_p'
-  | 'triode';
+  | 'triode'
+  | 'pentode'
+  | 'opamp';
 
-export type WaveformType = 'sine' | 'square' | 'triangle' | 'sawtooth' | 'melody';
+export type WaveformType = 'sine' | 'square' | 'triangle' | 'sawtooth' | 'melody' | 'sweet_child' | 'sweep';
 export type LedColor = 'red' | 'amber' | 'green' | 'blue' | 'white';
-export type TubeModelId = '12AX7' | '12AY7' | '6SN7' | '6L6' | 'EL34' | 'custom';
+export type TubeModelId =
+  | '12AX7'
+  | '12AY7'
+  | '6SN7'
+  | '6L6'
+  | 'EL34'
+  | 'EL84'
+  | '6V6GT'
+  | 'EF86'
+  | 'custom';
 
 export interface ComponentParams {
   // Sources
@@ -30,6 +42,9 @@ export interface ComponentParams {
   phase?: number;          // AC phase (deg)
   waveform?: WaveformType; // AC waveform
   noisePercent?: number;   // AC Gaussian-like noise (% of peak amplitude)
+  sweepStartHz?: number;   // AC frequency sweep start (Hz)
+  sweepStopHz?: number;    // AC frequency sweep stop (Hz)
+  sweepDuration?: number;  // AC frequency sweep period (s)
 
   // Passives
   resistance?: number;     // Ohms
@@ -55,8 +70,9 @@ export interface ComponentParams {
   // Speaker
   impedance?: number;      // Nominal Ohms (e.g. 8)
 
-  // Switch
+  // Switch / Momentary Pushbutton
   closed?: boolean;
+  normallyClosed?: boolean;
 
   // BJT
   beta?: number;           // Forward current gain hFE
@@ -67,13 +83,21 @@ export interface ComponentParams {
   kp?: number;             // Transconductance A/V^2
   lambda?: number;         // Channel-length modulation (1/V)
 
-  // Triode vacuum tube
+  // Triode / Pentode vacuum tube
   tubeModel?: TubeModelId;
-  mu?: number;             // Amplification factor
+  mu?: number;             // Amplification factor (or screen mu for pentode)
   korenKp?: number;        // Koren Kp
   korenKvb?: number;       // Koren Kvb
-  korenKg1?: number;       // Koren Kg1
+  korenKg1?: number;       // Koren Kg1 (plate)
+  korenKg2?: number;       // Koren Kg2 (screen grid, pentode)
   korenEx?: number;        // Koren Ex
+
+  // Op-Amp
+  openLoopGain?: number;     // Open-loop DC gain Aol (V/V)
+  railPos?: number;          // Positive output saturation rail (V)
+  railNeg?: number;          // Negative output saturation rail (V)
+  outputResistance?: number; // Output impedance Rout (Ohms)
+  inputImpedance?: number;   // Differential input impedance Rin (Ohms)
 }
 
 export interface CircuitComponent {
@@ -160,3 +184,9 @@ export type EditorTool =
   | 'probe_i'
   | 'delete'
   | ComponentType;
+
+export interface MultiSelection {
+  componentIds: string[];
+  wireIds: string[];
+  probeIds: string[];
+}

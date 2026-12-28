@@ -552,6 +552,60 @@ export const PRESET_CIRCUITS: CircuitDocument[] = [
     ],
   },
   {
+    id: 'bjt_bistable',
+    name: 'BJT Bistable Flip-Flop (SR Latch)',
+    description: 'Cross-coupled 2-transistor memory latch with momentary SET & RESET buttons and Q / Q̄ LEDs',
+    components: [
+      { id: 'vdc', type: 'dc_source', label: 'Vcc', x: 40, y: 280, rotation: 90, params: { voltage: 9 } },
+      { id: 'rc1', type: 'resistor', label: 'Rc1', x: 300, y: 120, rotation: 90, params: { resistance: 470 } },
+      { id: 'led1', type: 'led', label: 'Q̄', x: 300, y: 200, rotation: 90, params: { ledColor: 'red' } },
+      { id: 'rc2', type: 'resistor', label: 'Rc2', x: 580, y: 120, rotation: 90, params: { resistance: 470 } },
+      { id: 'led2', type: 'led', label: 'Q', x: 580, y: 200, rotation: 90, params: { ledColor: 'green' } },
+      { id: 'rb1', type: 'resistor', label: 'Rb1', x: 440, y: 280, rotation: 0, params: { resistance: 22000 } },
+      { id: 'rb2', type: 'resistor', label: 'Rb2', x: 440, y: 340, rotation: 0, params: { resistance: 22000 } },
+      { id: 'q1', type: 'bjt_npn', label: 'Q1', x: 280, y: 400, rotation: 0, params: { beta: 150 } },
+      { id: 'q2', type: 'bjt_npn', label: 'Q2', x: 600, y: 400, rotation: 0, flipX: true, params: { beta: 150 } },
+      { id: 'c_por', type: 'capacitor', label: 'C1', x: 200, y: 440, rotation: 90, params: { capacitance: 100e-9, initialVoltage: 0 } },
+      { id: 'sw_set', type: 'push_button', label: 'SET', x: 120, y: 440, rotation: 270, params: { closed: false, normallyClosed: false } },
+      { id: 'sw_rst', type: 'push_button', label: 'RESET', x: 720, y: 440, rotation: 90, params: { closed: false, normallyClosed: false } },
+      { id: 'gnd1', type: 'ground', label: 'GND', x: 440, y: 480, rotation: 0, params: {} },
+    ],
+    wires: [
+      // +9V top rail at y=60
+      { id: 'w1', x1: 40, y1: 240, x2: 40, y2: 60 },
+      { id: 'w2', x1: 40, y1: 60, x2: 580, y2: 60 },
+      { id: 'w3', x1: 300, y1: 60, x2: 300, y2: 80 },
+      { id: 'w4', x1: 580, y1: 60, x2: 580, y2: 80 },
+      // Collector drops (LED cathode -> transistor collector)
+      { id: 'w5', x1: 300, y1: 240, x2: 300, y2: 360 },
+      { id: 'w6', x1: 580, y1: 240, x2: 580, y2: 360 },
+      // Cross-couple Rb1: C2 (580,360) -> B1 (240,400)
+      { id: 'w7', x1: 480, y1: 280, x2: 540, y2: 280 },
+      { id: 'w8', x1: 540, y1: 280, x2: 540, y2: 360 },
+      { id: 'w9', x1: 540, y1: 360, x2: 580, y2: 360 },
+      { id: 'w10', x1: 400, y1: 280, x2: 240, y2: 280 },
+      { id: 'w11', x1: 240, y1: 280, x2: 240, y2: 400 },
+      // Cross-couple Rb2: C1 (300,360) -> B2 (640,400)
+      { id: 'w12', x1: 400, y1: 340, x2: 340, y2: 340 },
+      { id: 'w13', x1: 340, y1: 340, x2: 340, y2: 360 },
+      { id: 'w14', x1: 340, y1: 360, x2: 300, y2: 360 },
+      { id: 'w15', x1: 480, y1: 340, x2: 640, y2: 340 },
+      { id: 'w16', x1: 640, y1: 340, x2: 640, y2: 400 },
+      // Trigger buttons & power-on cap to bases
+      { id: 'w17', x1: 120, y1: 400, x2: 240, y2: 400 },
+      { id: 'w18', x1: 640, y1: 400, x2: 720, y2: 400 },
+      // GND rail at y=480
+      { id: 'w19', x1: 40, y1: 320, x2: 40, y2: 480 },
+      { id: 'w20', x1: 300, y1: 440, x2: 300, y2: 480 },
+      { id: 'w21', x1: 580, y1: 440, x2: 580, y2: 480 },
+      { id: 'w22', x1: 40, y1: 480, x2: 720, y2: 480 },
+    ],
+    probes: [
+      { id: 'p_q', kind: 'voltage', label: 'Q (C1)', color: '#10b981', x: 300, y: 360, visible: true },
+      { id: 'p_qbar', kind: 'voltage', label: 'Q̄ (C2)', color: '#ef4444', x: 580, y: 360, visible: true },
+    ],
+  },
+  {
     id: 'blank',
     name: 'Blank Canvas',
     description: 'Empty schematic sheet with ground reference',

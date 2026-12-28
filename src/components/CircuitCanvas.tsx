@@ -5,12 +5,26 @@ import {
   CircuitWire,
   ComponentType,
   EditorTool,
+  MultiSelection,
   SimulationSnapshot,
 } from '../types/circuit';
 import { COMPONENT_CATALOG, getComponentTerminals, GRID_SIZE, snapToGrid } from '../engine/components';
 import { formatCurrent, formatPower, formatVoltage } from '../engine/units';
 import { SchematicSymbol, SchematicSymbolBody } from './SchematicSymbol';
-import { Maximize2, ZoomIn, ZoomOut, Activity, Eye, SlidersHorizontal, MousePointer } from 'lucide-react';
+import {
+  Maximize2,
+  ZoomIn,
+  ZoomOut,
+  Activity,
+  Eye,
+  SlidersHorizontal,
+  MousePointer,
+  RotateCw,
+  RotateCcw,
+  FlipHorizontal,
+  Trash2,
+  X,
+} from 'lucide-react';
 
 interface CircuitCanvasProps {
   components: CircuitComponent[];
@@ -20,19 +34,136 @@ interface CircuitCanvasProps {
   tool: EditorTool;
   selectedId: string | null;
   selectedKind: 'component' | 'wire' | 'probe' | null;
+  multiSelection: MultiSelection;
   isRunning: boolean;
   fitKey?: string;
   onSelect: (kind: 'component' | 'wire' | 'probe' | null, id: string | null) => void;
+  onSetSelection: (sel: MultiSelection) => void;
+  onToggleSelectItem: (kind: 'component' | 'wire' | 'probe', id: string) => void;
+  onMoveComponentStart?: (id: string) => void;
   onMoveComponent: (id: string, x: number, y: number) => void;
+  onMoveComponentEnd?: (id: string, moved: boolean) => void;
+  onMoveSelectionStart?: (sel: MultiSelection) => void;
+  onMoveSelection?: (dx: number, dy: number) => void;
+  onMoveSelectionEnd?: (moved: boolean) => void;
+  onMoveWireStart?: (id: string) => void;
+  onMoveWire?: (id: string, targetCoord: number) => void;
+  onMoveWireEnd?: (id: string, moved: boolean) => void;
+  onRotateComponent?: (id: string, delta?: 90 | -90) => void;
+  onFlipComponent?: (id: string) => void;
   onAddComponent: (type: ComponentType, x: number, y: number, rotation?: 0 | 90 | 180 | 270) => void;
   onAddWires: (segments: Array<{ x1: number; y1: number; x2: number; y2: number }>) => void;
   onDeleteItem: (kind: 'component' | 'wire' | 'probe', id: string) => void;
+  onDeleteMany: (sel: MultiSelection) => void;
   onToggleSwitch: (id: string) => void;
+  onSetMomentaryState?: (id: string, closed: boolean) => void;
   onAddVoltageProbe: (x: number, y: number) => void;
   onAddCurrentProbe: (componentId: string) => void;
   onCancelTool: () => void;
   onToggleSelectTool?: () => void;
   onOpenInspector?: () => void;
+  inspectorOpen?: boolean;
+}
+
+const EMPTY_SELECTION: MultiSelection = { componentIds: [], wireIds: [], probeIds: [] };
+
+type Point = { x: number; y: number };
+
+function pointInPolygon(px: number, py: number, polygon: Point[]): boolean {
+  let inside = false;
+  for (let i = 0, j = polygon.length - 1; i < polygon.length; j = i++) {
+    const xi = polygon[i].x;
+    const yi = polygon[i].y;
+    const xj = polygon[j].x;
+    const yj = polygon[j].y;
+    const intersects = yi > py !== yj > py && px < ((xj - xi) * (py - yi)) / (yj - yi + 1e-12) + xi;
+    if (intersects) inside = !inside;
+  }
+  return inside;
+}
+
+function orientation(ax: number, ay: number, bx: number, by: number, cx: number, cy: number): number {
+  const v = (by - ay) * (cx - bx) - (bx - ax) * (cy - by);
+  if (Math.abs(v) < 1e-9) return 0;
+  return v > 0 ? 1 : 2;
+}
+
+function onSegment(ax: number, ay: number, bx: number, by: number, cx: number, cy: number): boolean {
+  return (
+    bx <= Math.max(ax, cx) + 1e-9 &&
+    bx >= Math.min(ax, cx) - 1e-9 &&
+    by <= Math.max(ay, cy) + 1e-9 &&
+    by >= Math.min(ay, cy) - 1e-9
+  );
+}
+
+function segmentsIntersect(
+  ax: number,
+  ay: number,
+  bx: number,
+  by: number,
+  cx: number,
+  cy: number,
+  dx: number,
+  dy: number
+): boolean {
+  const o1 = orientation(ax, ay, bx, by, cx, cy);
+  const o2 = orientation(ax, ay, bx, by, dx, dy);
+  const o3 = orientation(cx, cy, dx, dy, ax, ay);
+  const o4 = orientation(cx, cy, dx, dy, bx, by);
+  if (o1 !== o2 && o3 !== o4) return true;
+  if (o1 === 0 && onSegment(ax, ay, cx, cy, bx, by)) return true;
+  if (o2 === 0 && onSegment(ax, ay, dx, dy, bx, by)) return true;
+  if (o3 === 0 && onSegment(cx, cy, ax, ay, dx, dy)) return true;
+  if (o4 === 0 && onSegment(cx, cy, bx, by, dx, dy)) return true;
+  return false;
+}
+
+function wireIntersectsPolygon(w: CircuitWire, polygon: Point[]): boolean {
+  if (pointInPolygon(w.x1, w.y1, polygon) || pointInPolygon(w.x2, w.y2, polygon)) {
+    return true;
+  }
+  for (let i = 0, j = polygon.length - 1; i < polygon.length; j = i++) {
+    if (segmentsIntersect(w.x1, w.y1, w.x2, w.y2, polygon[j].x, polygon[j].y, polygon[i].x, polygon[i].y)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function getItemsInLasso(
+  polygon: Point[],
+  components: CircuitComponent[],
+  wires: CircuitWire[],
+  probes: CircuitProbe[]
+): MultiSelection {
+  if (polygon.length < 3) return EMPTY_SELECTION;
+  const compById = new Map(components.map((c) => [c.id, c]));
+  const componentIds = components.filter((c) => pointInPolygon(c.x, c.y, polygon)).map((c) => c.id);
+  const wireIds = wires.filter((w) => wireIntersectsPolygon(w, polygon)).map((w) => w.id);
+  const probeIds = probes
+    .filter((p) => {
+      let px = p.x;
+      let py = p.y;
+      if (p.kind === 'current' && p.componentId) {
+        const comp = compById.get(p.componentId);
+        if (comp) {
+          px = comp.x;
+          py = comp.y + 22;
+        }
+      }
+      return pointInPolygon(px, py, polygon);
+    })
+    .map((p) => p.id);
+  return { componentIds, wireIds, probeIds };
+}
+
+function mergeSelections(a: MultiSelection, b: MultiSelection): MultiSelection {
+  return {
+    componentIds: Array.from(new Set([...a.componentIds, ...b.componentIds])),
+    wireIds: Array.from(new Set([...a.wireIds, ...b.wireIds])),
+    probeIds: Array.from(new Set([...a.probeIds, ...b.probeIds])),
+  };
 }
 
 function coordKey(x: number, y: number) {
@@ -153,19 +284,35 @@ export const CircuitCanvas: React.FC<CircuitCanvasProps> = ({
   tool,
   selectedId,
   selectedKind,
+  multiSelection,
   isRunning,
   fitKey,
   onSelect,
+  onSetSelection,
+  onToggleSelectItem,
+  onMoveComponentStart,
   onMoveComponent,
+  onMoveComponentEnd,
+  onMoveSelectionStart,
+  onMoveSelection,
+  onMoveSelectionEnd,
+  onMoveWireStart,
+  onMoveWire,
+  onMoveWireEnd,
+  onRotateComponent,
+  onFlipComponent,
   onAddComponent,
   onAddWires,
   onDeleteItem,
+  onDeleteMany,
   onToggleSwitch,
+  onSetMomentaryState,
   onAddVoltageProbe,
   onAddCurrentProbe,
   onCancelTool,
   onToggleSelectTool,
   onOpenInspector,
+  inspectorOpen = false,
 }) => {
   const containerRef = useRef<HTMLDivElement>(null);
   const [pan, setPan] = useState({ x: 80, y: 40 });
@@ -183,16 +330,156 @@ export const CircuitCanvas: React.FC<CircuitCanvasProps> = ({
   const [hoveredCompId, setHoveredCompId] = useState<string | null>(null);
   const [hoveredWireId, setHoveredWireId] = useState<string | null>(null);
   const [hoveredNodeKey, setHoveredNodeKey] = useState<string | null>(null);
+  const [lasso, setLasso] = useState<{ kind: 'select' | 'delete'; points: Point[]; additive: boolean } | null>(null);
+
+  const selectedCompIds = useMemo(() => new Set(multiSelection.componentIds), [multiSelection.componentIds]);
+  const selectedWireIds = useMemo(() => new Set(multiSelection.wireIds), [multiSelection.wireIds]);
+  const selectedProbeIds = useMemo(() => new Set(multiSelection.probeIds), [multiSelection.probeIds]);
+  const multiTotal =
+    multiSelection.componentIds.length + multiSelection.wireIds.length + multiSelection.probeIds.length;
+
+  const deletePreview = useMemo(() => {
+    if (!lasso || lasso.kind !== 'delete' || lasso.points.length < 3) {
+      return {
+        compIds: new Set<string>(),
+        wireIds: new Set<string>(),
+        probeIds: new Set<string>(),
+      };
+    }
+    const hit = getItemsInLasso(lasso.points, components, wires, probes);
+    return {
+      compIds: new Set(hit.componentIds),
+      wireIds: new Set(hit.wireIds),
+      probeIds: new Set(hit.probeIds),
+    };
+  }, [lasso, components, wires, probes]);
 
   const dragState = useRef<{
-    mode: 'none' | 'pan' | 'comp';
+    mode: 'none' | 'pan' | 'comp' | 'wire' | 'multi' | 'lasso' | 'push_btn';
     startScreenX: number;
     startScreenY: number;
     origX: number;
     origY: number;
     compId?: string;
+    btnRestClosed?: boolean;
+    btnDownAt?: number;
+    btnPointerId?: number;
+    wireId?: string;
+    wireIsHoriz?: boolean;
     moved: boolean;
+    allowPanClickSelect?: boolean;
+    lassoKind?: 'select' | 'delete';
+    lassoAdditive?: boolean;
+    lassoPoints?: Point[];
+    deleteHit?: { kind: 'component' | 'wire' | 'probe'; id: string } | null;
   }>({ mode: 'none', startScreenX: 0, startScreenY: 0, origX: 0, origY: 0, moved: false });
+  const btnReleaseTimersRef = useRef<Map<string, number>>(new Map());
+  const componentsRef = useRef(components);
+  componentsRef.current = components;
+
+  const pressMomentary = useCallback(
+    (comp: CircuitComponent, pointerId: number, target: HTMLElement | SVGElement) => {
+      if (!onSetMomentaryState) return;
+      const prevTimer = btnReleaseTimersRef.current.get(comp.id);
+      if (prevTimer !== undefined) {
+        window.clearTimeout(prevTimer);
+        btnReleaseTimersRef.current.delete(comp.id);
+      }
+      const restClosed = Boolean(comp.params.normallyClosed);
+      onSetMomentaryState(comp.id, !restClosed);
+      dragState.current = {
+        mode: 'push_btn',
+        compId: comp.id,
+        btnRestClosed: restClosed,
+        btnDownAt: performance.now(),
+        btnPointerId: pointerId,
+        startScreenX: 0,
+        startScreenY: 0,
+        origX: comp.x,
+        origY: comp.y,
+        moved: false,
+      };
+      try {
+        target.setPointerCapture?.(pointerId);
+      } catch {
+        // ignore pointer capture issues
+      }
+    },
+    [onSetMomentaryState]
+  );
+
+  const releaseMomentaryActive = useCallback(
+    (target?: EventTarget | null) => {
+      if (dragState.current.mode !== 'push_btn' || !dragState.current.compId) return;
+      const compId = dragState.current.compId;
+      const fallbackRest = dragState.current.btnRestClosed ?? false;
+      const downAt = dragState.current.btnDownAt ?? 0;
+      const pointerId = dragState.current.btnPointerId;
+      dragState.current.mode = 'none';
+      dragState.current.compId = undefined;
+      dragState.current.btnRestClosed = undefined;
+      dragState.current.btnDownAt = undefined;
+      dragState.current.btnPointerId = undefined;
+      if (pointerId !== undefined && target && 'releasePointerCapture' in target) {
+        try {
+          (target as HTMLElement).releasePointerCapture?.(pointerId);
+        } catch {
+          // ignore pointer capture issues
+        }
+      }
+      const releaseNow = () => {
+        btnReleaseTimersRef.current.delete(compId);
+        const latest = componentsRef.current.find((c) => c.id === compId);
+        const restClosed = latest ? Boolean(latest.params.normallyClosed) : fallbackRest;
+        onSetMomentaryState?.(compId, restClosed);
+      };
+      const elapsed = performance.now() - downAt;
+      const minPulseMs = 100;
+      if (elapsed >= minPulseMs) {
+        releaseNow();
+      } else {
+        const timer = window.setTimeout(releaseNow, minPulseMs - elapsed);
+        btnReleaseTimersRef.current.set(compId, timer);
+      }
+    },
+    [onSetMomentaryState]
+  );
+
+  const hitTestWorld = useCallback(
+    (wx: number, wy: number) => {
+      let hitComp: string | null = null;
+      let bestCompDist = 30;
+      for (const c of components) {
+        const d = Math.hypot(wx - c.x, wy - c.y);
+        if (d < bestCompDist) {
+          bestCompDist = d;
+          hitComp = c.id;
+        }
+      }
+      let hitWire: string | null = null;
+      if (!hitComp) {
+        let bestWireDist = 10;
+        for (const w of wires) {
+          const dx = w.x2 - w.x1;
+          const dy = w.y2 - w.y1;
+          const l2 = dx * dx + dy * dy;
+          let dist = Infinity;
+          if (l2 === 0) {
+            dist = Math.hypot(wx - w.x1, wy - w.y1);
+          } else {
+            const t = Math.max(0, Math.min(1, ((wx - w.x1) * dx + (wy - w.y1) * dy) / l2));
+            dist = Math.hypot(wx - (w.x1 + t * dx), wy - (w.y1 + t * dy));
+          }
+          if (dist < bestWireDist) {
+            bestWireDist = dist;
+            hitWire = w.id;
+          }
+        }
+      }
+      return { hitComp, hitWire };
+    },
+    [components, wires]
+  );
 
   const activePointers = useRef<Map<number, { x: number; y: number }>>(new Map());
   const pinchState = useRef<{
@@ -219,9 +506,10 @@ export const CircuitCanvas: React.FC<CircuitCanvasProps> = ({
     return () => cancelAnimationFrame(raf);
   }, [isRunning, showFlow]);
 
-  // Reset wireStart if tool changes
+  // Reset wireStart & lasso if tool changes
   useEffect(() => {
     setWireStart(null);
+    setLasso(null);
   }, [tool]);
 
   // Keyboard shortcuts specific to canvas (R to rotate preview, Tab to flip wire elbow, Esc to cancel)
@@ -234,7 +522,11 @@ export const CircuitCanvas: React.FC<CircuitCanvasProps> = ({
         e.preventDefault();
         setWireFlipAxis((f) => !f);
       } else if (e.key === 'Escape') {
-        if (wireStart) {
+        if (lasso) {
+          setLasso(null);
+          dragState.current.mode = 'none';
+          dragState.current.lassoPoints = undefined;
+        } else if (wireStart) {
           setWireStart(null);
         } else {
           onCancelTool();
@@ -253,7 +545,7 @@ export const CircuitCanvas: React.FC<CircuitCanvasProps> = ({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [wireStart, tool, onCancelTool]);
+  }, [wireStart, lasso, tool, onCancelTool]);
 
   const screenToWorld = useCallback(
     (clientX: number, clientY: number) => {
@@ -441,8 +733,18 @@ export const CircuitCanvas: React.FC<CircuitCanvasProps> = ({
 
     if (e.button !== 0) return;
 
-    // Pan mode: never select or move components/wires/probes
+    // Pan mode: pressing directly on a momentary pushbutton triggers it (hold to activate);
+    // otherwise drag always pans and a clean click selects & lets you edit.
     if (tool === 'pan') {
+      const { hitComp: panHitComp } = hitTestWorld(world.x, world.y);
+      if (panHitComp && onSetMomentaryState) {
+        const hitItem = components.find((item) => item.id === panHitComp);
+        if (hitItem?.type === 'push_button') {
+          onSelect('component', hitItem.id);
+          pressMomentary(hitItem, e.pointerId, e.currentTarget as HTMLElement);
+          return;
+        }
+      }
       dragState.current = {
         mode: 'pan',
         startScreenX: e.clientX,
@@ -450,6 +752,7 @@ export const CircuitCanvas: React.FC<CircuitCanvasProps> = ({
         origX: pan.x,
         origY: pan.y,
         moved: false,
+        allowPanClickSelect: true,
       };
       return;
     }
@@ -466,16 +769,26 @@ export const CircuitCanvas: React.FC<CircuitCanvasProps> = ({
       return;
     }
 
-    // Wire mode
+    // Wire mode: continue chaining only when clicking empty space; stop when connecting to a component terminal
     if (tool === 'wire') {
       if (!wireStart) {
         setWireStart({ x: sx, y: sy });
+      } else if (wireStart.x === sx && wireStart.y === sy) {
+        // Clicking the active anchor point again finishes the current wire chain
+        setWireStart(null);
       } else {
         const segs = getWirePreviewSegments(wireStart.x, wireStart.y, sx, sy);
         if (segs.length > 0) {
           onAddWires(segs);
         }
-        setWireStart(null);
+        const landedOnComponentTerminal = components.some((c) =>
+          getComponentTerminals(c).some((t) => Math.round(t.x) === sx && Math.round(t.y) === sy)
+        );
+        if (landedOnComponentTerminal) {
+          setWireStart(null);
+        } else {
+          setWireStart({ x: sx, y: sy });
+        }
       }
       return;
     }
@@ -486,40 +799,7 @@ export const CircuitCanvas: React.FC<CircuitCanvasProps> = ({
       return;
     }
 
-    const hitTest = (wx: number, wy: number) => {
-      let hitComp: string | null = null;
-      let bestCompDist = 30;
-      for (const c of components) {
-        const d = Math.hypot(wx - c.x, wy - c.y);
-        if (d < bestCompDist) {
-          bestCompDist = d;
-          hitComp = c.id;
-        }
-      }
-      let hitWire: string | null = null;
-      if (!hitComp) {
-        let bestWireDist = 10;
-        for (const w of wires) {
-          const dx = w.x2 - w.x1;
-          const dy = w.y2 - w.y1;
-          const l2 = dx * dx + dy * dy;
-          let dist = Infinity;
-          if (l2 === 0) {
-            dist = Math.hypot(wx - w.x1, wy - w.y1);
-          } else {
-            const t = Math.max(0, Math.min(1, ((wx - w.x1) * dx + (wy - w.y1) * dy) / l2));
-            dist = Math.hypot(wx - (w.x1 + t * dx), wy - (w.y1 + t * dy));
-          }
-          if (dist < bestWireDist) {
-            bestWireDist = dist;
-            hitWire = w.id;
-          }
-        }
-      }
-      return { hitComp, hitWire };
-    };
-
-    const { hitComp, hitWire } = hitTest(world.x, world.y);
+    const { hitComp, hitWire } = hitTestWorld(world.x, world.y);
 
     // Current Probe mode
     if (tool === 'probe_i') {
@@ -529,12 +809,50 @@ export const CircuitCanvas: React.FC<CircuitCanvasProps> = ({
       return;
     }
 
-    // Delete mode
+    // Delete mode: drag draws a delete lasso; clean click deletes the clicked item
     if (tool === 'delete') {
-      if (hitComp) {
-        onDeleteItem('component', hitComp);
-      } else if (hitWire) {
-        onDeleteItem('wire', hitWire);
+      let hitProbe: string | null = null;
+      for (const p of probes) {
+        let px = p.x;
+        let py = p.y;
+        if (p.kind === 'current' && p.componentId) {
+          const comp = components.find((c) => c.id === p.componentId);
+          if (comp) {
+            px = comp.x;
+            py = comp.y + 22;
+          }
+        }
+        const nearPin = Math.hypot(world.x - px, world.y - py) < 10;
+        const inBadge = world.x >= px + 10 && world.x <= px + 88 && world.y >= py - 30 && world.y <= py - 6;
+        if (nearPin || inBadge) {
+          hitProbe = p.id;
+          break;
+        }
+      }
+      const deleteHit: { kind: 'component' | 'wire' | 'probe'; id: string } | null = hitProbe
+        ? { kind: 'probe', id: hitProbe }
+        : hitComp
+        ? { kind: 'component', id: hitComp }
+        : hitWire
+        ? { kind: 'wire', id: hitWire }
+        : null;
+      const startPt: Point = { x: world.x, y: world.y };
+      dragState.current = {
+        mode: 'lasso',
+        startScreenX: e.clientX,
+        startScreenY: e.clientY,
+        origX: world.x,
+        origY: world.y,
+        moved: false,
+        lassoKind: 'delete',
+        lassoAdditive: false,
+        lassoPoints: [startPt],
+        deleteHit,
+      };
+      try {
+        e.currentTarget.setPointerCapture?.(e.pointerId);
+      } catch {
+        // ignore pointer capture issues
       }
       return;
     }
@@ -543,7 +861,24 @@ export const CircuitCanvas: React.FC<CircuitCanvasProps> = ({
     if (hitComp) {
       const comp = components.find((c) => c.id === hitComp);
       if (comp) {
+        if (e.shiftKey) {
+          onToggleSelectItem('component', comp.id);
+          return;
+        }
+        if (selectedCompIds.has(comp.id) && multiTotal > 1 && onMoveSelection) {
+          onMoveSelectionStart?.(multiSelection);
+          dragState.current = {
+            mode: 'multi',
+            startScreenX: e.clientX,
+            startScreenY: e.clientY,
+            origX: comp.x,
+            origY: comp.y,
+            moved: false,
+          };
+          return;
+        }
         onSelect('component', comp.id);
+        onMoveComponentStart?.(comp.id);
         dragState.current = {
           mode: 'comp',
           compId: comp.id,
@@ -558,20 +893,63 @@ export const CircuitCanvas: React.FC<CircuitCanvasProps> = ({
     }
 
     if (hitWire) {
+      if (e.shiftKey) {
+        onToggleSelectItem('wire', hitWire);
+        return;
+      }
+      if (selectedWireIds.has(hitWire) && multiTotal > 1 && onMoveSelection) {
+        onMoveSelectionStart?.(multiSelection);
+        dragState.current = {
+          mode: 'multi',
+          startScreenX: e.clientX,
+          startScreenY: e.clientY,
+          origX: world.x,
+          origY: world.y,
+          moved: false,
+        };
+        return;
+      }
       onSelect('wire', hitWire);
+      const w = wires.find((item) => item.id === hitWire);
+      if (w && onMoveWire) {
+        const isHoriz = Math.round(w.y1) === Math.round(w.y2);
+        const isVert = Math.round(w.x1) === Math.round(w.x2);
+        if (isHoriz || isVert) {
+          onMoveWireStart?.(w.id);
+          dragState.current = {
+            mode: 'wire',
+            wireId: w.id,
+            wireIsHoriz: isHoriz,
+            startScreenX: e.clientX,
+            startScreenY: e.clientY,
+            origX: w.x1,
+            origY: w.y1,
+            moved: false,
+          };
+        }
+      }
       return;
     }
 
-    // Otherwise pan background & clear selection
-    onSelect(null, null);
+    // Empty background in Select mode: drag draws a lasso selection; clean click clears selection
+    const startPt: Point = { x: world.x, y: world.y };
     dragState.current = {
-      mode: 'pan',
+      mode: 'lasso',
       startScreenX: e.clientX,
       startScreenY: e.clientY,
-      origX: pan.x,
-      origY: pan.y,
+      origX: world.x,
+      origY: world.y,
       moved: false,
+      lassoKind: 'select',
+      lassoAdditive: e.shiftKey,
+      lassoPoints: [startPt],
+      deleteHit: null,
     };
+    try {
+      e.currentTarget.setPointerCapture?.(e.pointerId);
+    } catch {
+      // ignore pointer capture issues
+    }
   };
 
   const handlePointerMove = (e: React.PointerEvent) => {
@@ -610,6 +988,35 @@ export const CircuitCanvas: React.FC<CircuitCanvasProps> = ({
       return;
     }
 
+    if (dragState.current.mode === 'lasso' && dragState.current.lassoPoints && dragState.current.lassoKind) {
+      const distFromStart = Math.hypot(
+        e.clientX - dragState.current.startScreenX,
+        e.clientY - dragState.current.startScreenY
+      );
+      if (distFromStart > 5) dragState.current.moved = true;
+      const pts = dragState.current.lassoPoints;
+      const last = pts[pts.length - 1];
+      if (Math.hypot(world.x - last.x, world.y - last.y) >= 4 / Math.max(0.4, zoom)) {
+        pts.push({ x: world.x, y: world.y });
+        if (dragState.current.moved) {
+          setLasso({
+            kind: dragState.current.lassoKind,
+            points: [...pts],
+            additive: !!dragState.current.lassoAdditive,
+          });
+        }
+      }
+      return;
+    }
+
+    if (dragState.current.mode === 'multi' && onMoveSelection) {
+      const dx = (e.clientX - dragState.current.startScreenX) / zoom;
+      const dy = (e.clientY - dragState.current.startScreenY) / zoom;
+      if (Math.hypot(dx, dy) > 3) dragState.current.moved = true;
+      onMoveSelection(dx, dy);
+      return;
+    }
+
     if (dragState.current.mode === 'comp' && dragState.current.compId) {
       const dx = (e.clientX - dragState.current.startScreenX) / zoom;
       const dy = (e.clientY - dragState.current.startScreenY) / zoom;
@@ -617,6 +1024,19 @@ export const CircuitCanvas: React.FC<CircuitCanvasProps> = ({
       const nx = snapToGrid(dragState.current.origX + dx);
       const ny = snapToGrid(dragState.current.origY + dy);
       onMoveComponent(dragState.current.compId, nx, ny);
+      return;
+    }
+
+    if (dragState.current.mode === 'wire' && dragState.current.wireId && onMoveWire) {
+      const dx = (e.clientX - dragState.current.startScreenX) / zoom;
+      const dy = (e.clientY - dragState.current.startScreenY) / zoom;
+      if (dragState.current.wireIsHoriz) {
+        if (Math.abs(dy) > 3) dragState.current.moved = true;
+        onMoveWire(dragState.current.wireId, snapToGrid(dragState.current.origY + dy));
+      } else {
+        if (Math.abs(dx) > 3) dragState.current.moved = true;
+        onMoveWire(dragState.current.wireId, snapToGrid(dragState.current.origX + dx));
+      }
       return;
     }
 
@@ -676,14 +1096,106 @@ export const CircuitCanvas: React.FC<CircuitCanvasProps> = ({
     if (activePointers.current.size < 2) {
       pinchState.current = null;
     }
-    if (dragState.current.mode === 'comp' && !dragState.current.moved && dragState.current.compId) {
-      const c = components.find((item) => item.id === dragState.current.compId);
-      if (c?.type === 'switch' && tool === 'select') {
-        onToggleSwitch(c.id);
+    if (dragState.current.mode === 'push_btn' && dragState.current.compId) {
+      releaseMomentaryActive(e.currentTarget);
+      return;
+    }
+    if (dragState.current.mode === 'lasso') {
+      const kind = dragState.current.lassoKind;
+      const pts = dragState.current.lassoPoints ?? [];
+      const moved = dragState.current.moved;
+      const additive = !!dragState.current.lassoAdditive;
+      const deleteHit = dragState.current.deleteHit;
+      setLasso(null);
+      if (kind === 'delete') {
+        if (moved && pts.length >= 3) {
+          const hit = getItemsInLasso(pts, components, wires, probes);
+          if (hit.componentIds.length + hit.wireIds.length + hit.probeIds.length > 0) {
+            onDeleteMany(hit);
+          }
+        } else if (deleteHit) {
+          onDeleteItem(deleteHit.kind, deleteHit.id);
+        }
+      } else if (kind === 'select') {
+        if (moved && pts.length >= 3) {
+          const hit = getItemsInLasso(pts, components, wires, probes);
+          onSetSelection(additive ? mergeSelections(multiSelection, hit) : hit);
+        } else if (!additive) {
+          onSetSelection(EMPTY_SELECTION);
+        }
+      }
+      dragState.current.lassoPoints = undefined;
+      dragState.current.deleteHit = null;
+      dragState.current.mode = 'none';
+      return;
+    }
+    if (dragState.current.mode === 'multi') {
+      onMoveSelectionEnd?.(dragState.current.moved);
+      dragState.current.mode = 'none';
+      return;
+    }
+    if (
+      dragState.current.mode === 'pan' &&
+      !dragState.current.moved &&
+      dragState.current.allowPanClickSelect
+    ) {
+      const world = screenToWorld(e.clientX, e.clientY);
+      const { hitComp, hitWire } = hitTestWorld(world.x, world.y);
+      if (hitComp) {
+        if (e.shiftKey) {
+          onToggleSelectItem('component', hitComp);
+        } else {
+          onSelect('component', hitComp);
+          const c = components.find((item) => item.id === hitComp);
+          if (c?.type === 'switch') {
+            onToggleSwitch(c.id);
+          }
+        }
+      } else if (hitWire) {
+        if (e.shiftKey) {
+          onToggleSelectItem('wire', hitWire);
+        } else {
+          onSelect('wire', hitWire);
+        }
+      } else if (!e.shiftKey) {
+        onSelect(null, null);
       }
     }
+    if (dragState.current.mode === 'comp' && dragState.current.compId) {
+      const compId = dragState.current.compId;
+      const moved = dragState.current.moved;
+      onMoveComponentEnd?.(compId, moved);
+      if (!moved) {
+        const c = components.find((item) => item.id === compId);
+        if (c?.type === 'switch' && tool === 'select') {
+          onToggleSwitch(c.id);
+        }
+      }
+    }
+    if (dragState.current.mode === 'wire' && dragState.current.wireId) {
+      onMoveWireEnd?.(dragState.current.wireId, dragState.current.moved);
+    }
     dragState.current.mode = 'none';
+    dragState.current.allowPanClickSelect = false;
   };
+
+  // Release any held momentary button if window loses focus or pointer ends outside canvas
+  useEffect(() => {
+    const releaseMomentary = () => {
+      releaseMomentaryActive();
+    };
+    window.addEventListener('blur', releaseMomentary);
+    window.addEventListener('pointerup', releaseMomentary);
+    window.addEventListener('pointercancel', releaseMomentary);
+    const timers = btnReleaseTimersRef.current;
+    return () => {
+      window.removeEventListener('blur', releaseMomentary);
+      window.removeEventListener('pointerup', releaseMomentary);
+      window.removeEventListener('pointercancel', releaseMomentary);
+      timers.forEach((id) => window.clearTimeout(id));
+      timers.clear();
+    };
+  }, [releaseMomentaryActive]);
 
   const handleDrop = (e: React.DragEvent) => {
     e.preventDefault();
@@ -701,10 +1213,30 @@ export const CircuitCanvas: React.FC<CircuitCanvasProps> = ({
     tool !== 'probe_i' &&
     tool !== 'delete';
 
+  const replaceHoverTarget =
+    isPlacingComponent && cursorWorld
+      ? components.find(
+          (c) =>
+            Math.round(c.x) === cursorWorld.snappedX &&
+            Math.round(c.y) === cursorWorld.snappedY &&
+            c.type !== tool
+        ) ?? null
+      : null;
+
   const hoveredComp = hoveredCompId ? components.find((c) => c.id === hoveredCompId) : null;
   const hoveredCompTel = hoveredComp && snapshot ? snapshot.componentData[hoveredComp.id] : null;
   const hoveredNodeVoltage =
     hoveredNodeKey && snapshot ? snapshot.nodeVoltages[hoveredNodeKey] : undefined;
+
+  const hoveredWireObj = hoveredWireId ? wires.find((w) => w.id === hoveredWireId) : null;
+  const hoveredWireCursor =
+    tool === 'select' && hoveredWireObj
+      ? Math.round(hoveredWireObj.y1) === Math.round(hoveredWireObj.y2)
+        ? 'cursor-ns-resize'
+        : Math.round(hoveredWireObj.x1) === Math.round(hoveredWireObj.x2)
+        ? 'cursor-ew-resize'
+        : 'cursor-default'
+      : '';
 
   return (
     <div
@@ -716,7 +1248,7 @@ export const CircuitCanvas: React.FC<CircuitCanvasProps> = ({
           ? 'cursor-crosshair'
           : tool === 'delete'
           ? 'cursor-not-allowed'
-          : 'cursor-default'
+          : hoveredWireCursor || 'cursor-default'
       }`}
       onWheel={handleWheel}
       onPointerDown={handlePointerDown}
@@ -754,9 +1286,12 @@ export const CircuitCanvas: React.FC<CircuitCanvasProps> = ({
           {wires.map((w) => {
             const k1 = coordKey(w.x1, w.y1);
             const v = snapshot?.nodeVoltages[k1];
-            const isSel = selectedKind === 'wire' && selectedId === w.id;
+            const isDelPreview = deletePreview.wireIds.has(w.id);
+            const isSel = selectedWireIds.has(w.id);
             const isHov = hoveredWireId === w.id;
-            const baseColor = isSel
+            const baseColor = isDelPreview
+              ? '#F43F5E'
+              : isSel
               ? '#06B6D4'
               : showVoltageColors && snapshot
               ? getVoltageStroke(v, isDark)
@@ -771,15 +1306,15 @@ export const CircuitCanvas: React.FC<CircuitCanvasProps> = ({
             return (
               <g key={w.id}>
                 {/* Hit highlight */}
-                {(isSel || isHov) && (
+                {(isSel || isHov || isDelPreview) && (
                   <line
                     x1={w.x1}
                     y1={w.y1}
                     x2={w.x2}
                     y2={w.y2}
-                    stroke={isSel ? '#06B6D4' : '#94A3B8'}
+                    stroke={isDelPreview ? '#F43F5E' : isSel ? '#06B6D4' : '#94A3B8'}
                     strokeWidth={6}
-                    strokeOpacity={0.28}
+                    strokeOpacity={isDelPreview ? 0.35 : 0.28}
                     strokeLinecap="round"
                   />
                 )}
@@ -838,16 +1373,33 @@ export const CircuitCanvas: React.FC<CircuitCanvasProps> = ({
           })}
 
           {/* Components */}
-          {components.map((comp) => (
-            <SchematicSymbol
-              key={comp.id}
-              component={comp}
-              telemetry={snapshot?.componentData[comp.id]}
-              selected={selectedKind === 'component' && selectedId === comp.id}
-              hovered={hoveredCompId === comp.id}
-              onToggleSwitch={tool === 'select' ? onToggleSwitch : undefined}
-            />
-          ))}
+          {components.map((comp) => {
+            const isDelPreview = deletePreview.compIds.has(comp.id);
+            return (
+              <g key={comp.id}>
+                <SchematicSymbol
+                  component={comp}
+                  telemetry={snapshot?.componentData[comp.id]}
+                  selected={selectedCompIds.has(comp.id)}
+                  hovered={hoveredCompId === comp.id}
+                  onToggleSwitch={tool === 'select' || tool === 'pan' ? onToggleSwitch : undefined}
+                  canTriggerPushButton={tool === 'pan' && Boolean(onSetMomentaryState)}
+                />
+                {isDelPreview && (
+                  <circle
+                    cx={comp.x}
+                    cy={comp.y}
+                    r={28}
+                    fill="rgba(244, 63, 94, 0.14)"
+                    stroke="#F43F5E"
+                    strokeWidth={1.75}
+                    strokeDasharray="4 3"
+                    pointerEvents="none"
+                  />
+                )}
+              </g>
+            );
+          })}
 
           {/* Terminal connection pins (visible on hover or when wiring) */}
           {(tool === 'wire' || tool === 'probe_v' || hoveredCompId) &&
@@ -874,39 +1426,87 @@ export const CircuitCanvas: React.FC<CircuitCanvasProps> = ({
               );
             })}
 
-          {/* Active Wire Preview */}
-          {tool === 'wire' && wireStart && cursorWorld && (
+          {/* Active Wire Mode Reticle & Continuous Rubberband Preview */}
+          {tool === 'wire' && cursorWorld && (
             <g pointerEvents="none">
-              {getWirePreviewSegments(
-                wireStart.x,
-                wireStart.y,
-                cursorWorld.snappedX,
-                cursorWorld.snappedY
-              ).map((seg, i) => (
-                <line
-                  key={i}
-                  x1={seg.x1}
-                  y1={seg.y1}
-                  x2={seg.x2}
-                  y2={seg.y2}
-                  stroke="#06B6D4"
-                  strokeWidth={2}
-                  strokeDasharray="5 4"
-                />
-              ))}
-              <circle cx={wireStart.x} cy={wireStart.y} r={4} fill="#06B6D4" />
+              {wireStart && (
+                <>
+                  {getWirePreviewSegments(
+                    wireStart.x,
+                    wireStart.y,
+                    cursorWorld.snappedX,
+                    cursorWorld.snappedY
+                  ).map((seg, i) => (
+                    <line
+                      key={i}
+                      x1={seg.x1}
+                      y1={seg.y1}
+                      x2={seg.x2}
+                      y2={seg.y2}
+                      stroke="#06B6D4"
+                      strokeWidth={2}
+                      strokeDasharray="5 4"
+                    />
+                  ))}
+                  <circle cx={wireStart.x} cy={wireStart.y} r={4.5} fill="#06B6D4" />
+                  <circle
+                    cx={wireStart.x}
+                    cy={wireStart.y}
+                    r={8}
+                    fill="none"
+                    stroke="#06B6D4"
+                    strokeWidth={1.2}
+                    opacity={0.55}
+                  />
+                </>
+              )}
+              {/* Snapped cursor target crosshair so wire mode is unmistakable */}
+              <g transform={`translate(${cursorWorld.snappedX}, ${cursorWorld.snappedY})`} stroke="#06B6D4" strokeWidth={1.2} opacity={0.85}>
+                <line x1={-7} y1={0} x2={-2.5} y2={0} />
+                <line x1={2.5} y1={0} x2={7} y2={0} />
+                <line x1={0} y1={-7} x2={0} y2={-2.5} />
+                <line x1={0} y1={2.5} x2={0} y2={7} />
+                <circle cx={0} cy={0} r={2} fill="#06B6D4" stroke="none" />
+              </g>
             </g>
           )}
 
-          {/* Component Placement Ghost Preview */}
+          {/* Component Placement Ghost Preview (amber highlight when replacing an existing part in place) */}
           {isPlacingComponent && cursorWorld && (
             <g
-              transform={`translate(${cursorWorld.snappedX}, ${cursorWorld.snappedY}) rotate(${previewRotation})`}
-              opacity={0.55}
-              className="text-cyan-400"
+              transform={`translate(${cursorWorld.snappedX}, ${cursorWorld.snappedY})`}
               pointerEvents="none"
             >
-              <SchematicSymbolBody type={tool as ComponentType} />
+              {replaceHoverTarget && (
+                <>
+                  <circle
+                    cx={0}
+                    cy={0}
+                    r={32}
+                    fill="rgba(245, 158, 11, 0.14)"
+                    stroke="#F59E0B"
+                    strokeWidth={1.5}
+                    strokeDasharray="4 3"
+                  />
+                  <text
+                    x={0}
+                    y={-38}
+                    textAnchor="middle"
+                    className="fill-amber-600 dark:fill-amber-400 text-[10px] font-mono font-semibold"
+                  >
+                    Replace {replaceHoverTarget.label}
+                  </text>
+                </>
+              )}
+              <g
+                transform={`rotate(${replaceHoverTarget ? replaceHoverTarget.rotation : previewRotation})${
+                  replaceHoverTarget?.flipX ? ' scale(-1, 1)' : ''
+                }`}
+                opacity={replaceHoverTarget ? 0.85 : 0.55}
+                className={replaceHoverTarget ? 'text-amber-500' : 'text-cyan-400'}
+              >
+                <SchematicSymbolBody type={tool as ComponentType} />
+              </g>
             </g>
           )}
 
@@ -928,40 +1528,41 @@ export const CircuitCanvas: React.FC<CircuitCanvasProps> = ({
                 : p.kind === 'voltage'
                 ? formatVoltage(val)
                 : formatCurrent(val);
-            const isSel = selectedKind === 'probe' && selectedId === p.id;
+            const isDelPreview = deletePreview.probeIds.has(p.id);
+            const isSel = selectedProbeIds.has(p.id);
 
             return (
               <g
                 key={p.id}
                 transform={`translate(${px}, ${py})`}
-                pointerEvents={tool === 'select' || tool === 'delete' ? 'auto' : 'none'}
-                className={tool === 'select' || tool === 'delete' ? 'cursor-pointer' : undefined}
+                pointerEvents={tool === 'select' || tool === 'pan' ? 'auto' : 'none'}
+                className={tool === 'select' || tool === 'pan' ? 'cursor-pointer' : undefined}
                 onPointerDown={(e) => {
-                  if (tool !== 'select' && tool !== 'delete') return;
+                  if (tool !== 'select' && tool !== 'pan') return;
                   e.stopPropagation();
-                  if (tool === 'delete') {
-                    onDeleteItem('probe', p.id);
+                  if (e.shiftKey) {
+                    onToggleSelectItem('probe', p.id);
                   } else {
                     onSelect('probe', p.id);
                   }
                 }}
               >
-                <line x1={0} y1={0} x2={12} y2={-14} stroke={p.color} strokeWidth={1.5} />
-                <circle cx={0} cy={0} r={3.5} fill={p.color} />
+                <line x1={0} y1={0} x2={12} y2={-14} stroke={isDelPreview ? '#F43F5E' : p.color} strokeWidth={1.5} />
+                <circle cx={0} cy={0} r={3.5} fill={isDelPreview ? '#F43F5E' : p.color} />
                 <rect
                   x={12}
                   y={-28}
                   width={Math.max(58, valStr.length * 6.5 + 16)}
                   height={20}
                   rx={4}
-                  fill={isDark ? '#111622' : '#FFFFFF'}
-                  stroke={isSel ? '#FFFFFF' : p.color}
-                  strokeWidth={isSel ? 1.8 : 1.2}
+                  fill={isDelPreview ? (isDark ? 'rgba(136, 19, 55, 0.7)' : 'rgba(255, 228, 230, 0.95)') : isDark ? '#111622' : '#FFFFFF'}
+                  stroke={isDelPreview ? '#F43F5E' : isSel ? '#06B6D4' : p.color}
+                  strokeWidth={isDelPreview || isSel ? 1.8 : 1.2}
                 />
                 <text
                   x={18}
                   y={-15}
-                  fill={p.color}
+                  fill={isDelPreview ? '#F43F5E' : p.color}
                   className="font-mono text-[10px] font-semibold"
                 >
                   {p.kind === 'voltage' ? 'V' : 'I'}: {valStr}
@@ -969,8 +1570,57 @@ export const CircuitCanvas: React.FC<CircuitCanvasProps> = ({
               </g>
             );
           })}
+
+          {/* Freeform Lasso Selection Polygon */}
+          {lasso && lasso.points.length >= 2 && (
+            <polygon
+              points={lasso.points.map((pt) => `${pt.x},${pt.y}`).join(' ')}
+              fill={lasso.kind === 'delete' ? 'rgba(244, 63, 94, 0.14)' : 'rgba(6, 182, 212, 0.12)'}
+              stroke={lasso.kind === 'delete' ? '#F43F5E' : '#06B6D4'}
+              strokeWidth={1.75}
+              strokeDasharray="6 4"
+              strokeLinejoin="round"
+              vectorEffect="non-scaling-stroke"
+              pointerEvents="none"
+            />
+          )}
         </g>
       </svg>
+
+      {/* Top-Left Wire Mode Indicator */}
+      {tool === 'wire' && (
+        <div
+          className="absolute top-2.5 left-2.5 sm:top-3 sm:left-3 flex items-center gap-1.5 bg-cyan-500/15 dark:bg-cyan-950/80 border border-cyan-500/50 text-cyan-700 dark:text-cyan-300 rounded-md px-2 py-1 text-[11px] font-mono backdrop-blur-sm select-none"
+          onPointerDown={(e) => e.stopPropagation()}
+          onPointerUp={(e) => e.stopPropagation()}
+        >
+          <span className="w-2 h-2 rounded-full bg-cyan-500 animate-pulse shrink-0" />
+          <span className="font-semibold whitespace-nowrap">
+            {wireStart ? 'WIRE · Chaining' : 'WIRE MODE'}
+          </span>
+          {wireStart && (
+            <button
+              type="button"
+              onClick={() => setWireStart(null)}
+              className="ml-1 px-1.5 py-0.5 rounded bg-cyan-500/20 hover:bg-cyan-500/35 text-cyan-800 dark:text-cyan-100 text-[10px] font-semibold transition-colors"
+              title="Stop current wire chain (stay in Wire Mode)"
+            >
+              Finish
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => {
+              setWireStart(null);
+              onCancelTool();
+            }}
+            className="px-1.5 py-0.5 rounded bg-slate-900/10 dark:bg-white/10 hover:bg-slate-900/20 dark:hover:bg-white/20 text-cyan-900 dark:text-cyan-100 text-[10px] font-semibold transition-colors"
+            title="Exit Wire Mode (Esc)"
+          >
+            Exit
+          </button>
+        </div>
+      )}
 
       {/* Top-Right Canvas HUD Controls */}
       <div
@@ -1053,22 +1703,107 @@ export const CircuitCanvas: React.FC<CircuitCanvasProps> = ({
 
       {/* Bottom-Left Live Probe HUD, Mobile Quick Edit, & Mode Hint */}
       <div className="absolute bottom-2.5 left-2.5 right-2.5 sm:right-auto sm:bottom-3 sm:left-3 flex flex-col items-start gap-1.5 pointer-events-none">
-        {selectedKind === 'component' && selectedId && onOpenInspector && (
-          <button
+        {multiTotal >= 2 && (
+          <div
+            className="pointer-events-auto flex items-center gap-1.5 bg-white/95 dark:bg-[#111622]/95 border border-cyan-500/40 rounded-md px-2 py-1 text-xs shadow-sm backdrop-blur-sm"
             onPointerDown={(e) => e.stopPropagation()}
             onPointerUp={(e) => e.stopPropagation()}
-            onClick={(e) => {
-              e.stopPropagation();
-              onOpenInspector();
-            }}
-            className="lg:hidden pointer-events-auto px-3 py-1.5 rounded-md bg-cyan-500 text-slate-950 text-xs font-semibold flex items-center gap-1.5 shadow-sm"
           >
-            <SlidersHorizontal className="w-3.5 h-3.5" />
-            <span>
-              Edit {components.find((c) => c.id === selectedId)?.label ?? 'Part'}
+            <span className="font-mono font-semibold text-cyan-700 dark:text-cyan-300 px-1 whitespace-nowrap">
+              {multiTotal} selected
             </span>
-          </button>
+            <span className="hidden sm:inline font-mono text-[11px] text-slate-500 dark:text-slate-400">
+              ({multiSelection.componentIds.length}P · {multiSelection.wireIds.length}W
+              {multiSelection.probeIds.length > 0 ? ` · ${multiSelection.probeIds.length}Pr` : ''})
+            </span>
+            <button
+              onClick={() => onDeleteMany(multiSelection)}
+              className="ml-0.5 px-2 py-1 rounded bg-rose-500/15 hover:bg-rose-500/25 text-rose-600 dark:text-rose-400 text-[11px] font-semibold flex items-center gap-1 transition-colors whitespace-nowrap"
+              title="Delete selected items (Del)"
+            >
+              <Trash2 className="w-3 h-3" />
+              <span>Delete</span>
+            </button>
+            <button
+              onClick={() => onSetSelection(EMPTY_SELECTION)}
+              className="p-1 rounded text-slate-500 hover:text-slate-900 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+              title="Clear selection"
+              aria-label="Clear selection"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
         )}
+
+        {selectedKind === 'component' && selectedId && (() => {
+          const showRotateFlip = tool !== 'pan' && Boolean(onRotateComponent || onFlipComponent);
+          const showEditButton = Boolean(onOpenInspector && !inspectorOpen);
+          if (!showRotateFlip && !showEditButton) return null;
+          return (
+            <div
+              className={`pointer-events-auto items-center gap-1 bg-white/95 dark:bg-[#111622]/95 border border-slate-200 dark:border-slate-700 rounded-md p-1 shadow-sm backdrop-blur-sm ${
+                showRotateFlip ? 'flex' : 'flex lg:hidden'
+              }`}
+              onPointerDown={(e) => e.stopPropagation()}
+              onPointerUp={(e) => e.stopPropagation()}
+            >
+              {showRotateFlip && onRotateComponent && (
+                <>
+                  <button
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onRotateComponent(selectedId, -90);
+                    }}
+                    className="p-1.5 rounded text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+                    title="Rotate 90° Counter-Clockwise"
+                    aria-label="Rotate 90 degrees counter-clockwise"
+                  >
+                    <RotateCcw className="w-3.5 h-3.5" />
+                  </button>
+                  <button
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onRotateComponent(selectedId, 90);
+                    }}
+                    className="px-2 py-1.5 rounded text-xs font-medium flex items-center gap-1 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors whitespace-nowrap"
+                    title="Rotate 90° Clockwise (R)"
+                    aria-label="Rotate 90 degrees clockwise"
+                  >
+                    <RotateCw className="w-3.5 h-3.5" />
+                    <span>Rotate</span>
+                  </button>
+                </>
+              )}
+              {showRotateFlip && onFlipComponent && (
+                <button
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onFlipComponent(selectedId);
+                  }}
+                  className="p-1.5 rounded text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+                  title="Flip Horizontally (F)"
+                  aria-label="Flip horizontally"
+                >
+                  <FlipHorizontal className="w-3.5 h-3.5" />
+                </button>
+              )}
+              {showEditButton && onOpenInspector && (
+                <button
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onOpenInspector();
+                  }}
+                  className="lg:hidden px-2.5 py-1.5 rounded bg-cyan-500 text-slate-950 text-xs font-semibold flex items-center gap-1.5"
+                >
+                  <SlidersHorizontal className="w-3.5 h-3.5" />
+                  <span>
+                    Edit {components.find((c) => c.id === selectedId)?.label ?? 'Part'}
+                  </span>
+                </button>
+              )}
+            </div>
+          );
+        })()}
 
         {(hoveredComp || hoveredNodeVoltage !== undefined) && (
           <div className="bg-white/95 dark:bg-[#111622]/95 border border-slate-200 dark:border-slate-700 rounded-md px-3 py-2 text-xs shadow-sm backdrop-blur-sm">
@@ -1111,20 +1846,22 @@ export const CircuitCanvas: React.FC<CircuitCanvasProps> = ({
 
         <div className="hidden sm:block text-[11px] font-mono text-slate-500 dark:text-slate-500 bg-white/80 dark:bg-[#0B0E14]/80 px-2.5 py-1 rounded border border-slate-200/70 dark:border-slate-800/80">
           {tool === 'pan'
-            ? 'Pan & Zoom mode · Drag to pan · Wheel or pinch to zoom · Click Select / Move (V) to edit parts'
+            ? 'Pan & Zoom mode · Drag to pan · Click parts/wires to select & edit · Wheel or pinch to zoom · V to move'
             : tool === 'wire'
             ? wireStart
-              ? 'Click endpoint to place wire · Tab flips corner · Esc cancels'
-              : 'Click start grid point or terminal to draw wire'
+              ? 'Click empty space to continue · Terminal finishes wire · Right-click or Esc cancels · Tab flips corner'
+              : 'Wire mode active · Click start grid point or terminal to begin'
             : tool === 'probe_v'
             ? 'Click any wire or terminal node to attach a Voltage Probe'
             : tool === 'probe_i'
             ? 'Click any component to attach a Current Probe'
             : tool === 'delete'
-            ? 'Click any component, wire, or probe to delete'
+            ? 'Click to delete · Drag to lasso-delete multiple items'
             : isPlacingComponent
-            ? `Click grid to place ${COMPONENT_CATALOG[tool as ComponentType].name} · R rotates · Esc exits`
-            : 'Drag components to move · Click switch to toggle · R rotates selected · Alt+Drag or Wheel to pan/zoom'}
+            ? replaceHoverTarget
+              ? `Click to replace ${replaceHoverTarget.label} in place · Esc exits`
+              : `Click grid to place ${COMPONENT_CATALOG[tool as ComponentType].name} · Place over a part to replace · R rotates · Esc exits`
+            : 'Drag background to lasso-select · Shift adds/toggles · Ctrl+A selects all · Drag selection to move · R rotates'}
         </div>
       </div>
     </div>

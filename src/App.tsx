@@ -7,6 +7,7 @@ import {
   ComponentParams,
   ComponentType,
   EditorTool,
+  MultiSelection,
   ScopeSample,
   SimulationSnapshot,
 } from './types/circuit';
@@ -23,14 +24,24 @@ import {
   getMelodyNoteDuration,
   SolverState,
   stepSimulation,
+  SWEET_CHILD_MIN_FREQ,
+  SWEET_CHILD_NOTES,
 } from './engine/solver';
+import { computeBodeSweep } from './engine/bode';
 import { exportToLtspiceAsc, exportToLtspiceCir } from './engine/ltspiceExport';
+import {
+  moveSelectionWithWires,
+  moveWireSegmentWithConnections,
+  transformComponentWithWires,
+  replaceComponentWithWires,
+} from './engine/wireFollow';
 import { formatTime, PROBE_COLORS } from './engine/units';
 import { AudioEngineStatus, SpeakerAudioEngine } from './engine/audio';
-import { PaletteSidebar } from './components/PaletteSidebar';
+import { PaletteSidebar, TOOL_BUTTONS } from './components/PaletteSidebar';
 import { CircuitCanvas } from './components/CircuitCanvas';
 import { InspectorPanel } from './components/InspectorPanel';
 import { Oscilloscope } from './components/Oscilloscope';
+import { AiAssistantBar } from './components/AiAssistantBar';
 import {
   ChevronDown,
   Download,
@@ -41,12 +52,14 @@ import {
   Play,
   Redo2,
   RotateCcw,
+  Sparkles,
   StepForward,
   Sun,
   Undo2,
   Upload,
   Volume2,
   VolumeX,
+  X,
 } from 'lucide-react';
 
 const STORAGE_KEY = 'voltaic_lab_active_circuit_v1';
@@ -69,6 +82,8 @@ interface CircuitState {
   probes: CircuitProbe[];
 }
 
+const EMPTY_SELECTION: MultiSelection = { componentIds: [], wireIds: [], probeIds: [] };
+
 function uid(prefix: string): string {
   return `${prefix}_${Math.random().toString(36).slice(2, 9)}`;
 }
@@ -77,6 +92,7 @@ function getDefaultSimSettingsForPreset(presetId: string): { speed: number; scop
   switch (presetId) {
     case 'mosfet_driver':
     case 'bjt_multivibrator':
+    case 'bjt_bistable':
     case 'pot_dimmer':
       return { speed: 1.0, scopeWindow: 3.0 };
     case 'bassman_5f6a':
@@ -89,6 +105,27 @@ function getDefaultSimSettingsForPreset(presetId: string): { speed: number; scop
   }
 }
 
+const SAVED_CIRCUITS_KEY = 'voltaic_lab_saved_circuits_v1';
+
+function loadSavedCircuits(): CircuitDocument[] {
+  try {
+    const raw = localStorage.getItem(SAVED_CIRCUITS_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (d): d is CircuitDocument =>
+        !!d &&
+        typeof d.id === 'string' &&
+        typeof d.name === 'string' &&
+        Array.isArray(d.components) &&
+        Array.isArray(d.wires)
+    );
+  } catch {
+    return [];
+  }
+}
+
 function getInitialCircuitSetup(): {
   presetId: string;
   circuit: CircuitState;
@@ -96,35 +133,64 @@ function getInitialCircuitSetup(): {
   scopeWindow: number;
 } {
   try {
+    if (typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('reset') === '1') {
+      localStorage.removeItem(STORAGE_KEY);
+    }
     const saved = localStorage.getItem(STORAGE_KEY);
     if (saved) {
       const parsed = JSON.parse(saved) as CircuitDocument;
-      if (parsed && Array.isArray(parsed.components) && Array.isArray(parsed.wires)) {
+      const validComponents =
+        parsed && Array.isArray(parsed.components)
+          ? parsed.components.filter(
+              (c) =>
+                !!c &&
+                typeof c.id === 'string' &&
+                typeof c.type === 'string' &&
+                c.type in COMPONENT_CATALOG &&
+                Number.isFinite(c.x) &&
+                Number.isFinite(c.y)
+            )
+          : [];
+      const validWires =
+        parsed && Array.isArray(parsed.wires)
+          ? parsed.wires.filter(
+              (w) =>
+                !!w &&
+                typeof w.id === 'string' &&
+                Number.isFinite(w.x1) &&
+                Number.isFinite(w.y1) &&
+                Number.isFinite(w.x2) &&
+                Number.isFinite(w.y2)
+            )
+          : [];
+      if (parsed && validComponents.length > 0 && validComponents.length === parsed.components.length && validWires.length <= 2000) {
         // Recover preset ID accurately for push-pull Bassman vs Single Ended Tube Amp
-        const isPushPullBassman = parsed.components.some((c) => c.id === 'v4') && parsed.components.some((c) => c.id === 'v3a');
+        const isPushPullBassman = validComponents.some((c) => c.id === 'v4') && validComponents.some((c) => c.id === 'v3a');
         const hasUpdatedBassman =
           isPushPullBassman &&
-          parsed.components.some((c) => c.id === 'pot_mid') &&
-          parsed.components.some((c) => c.id === 'v2a') &&
-          parsed.components.some((c) => c.id === 'v_bias');
+          validComponents.some((c) => c.id === 'pot_mid') &&
+          validComponents.some((c) => c.id === 'v2a') &&
+          validComponents.some((c) => c.id === 'v_bias');
         if (isPushPullBassman && !hasUpdatedBassman) {
           // Stale auto-saved Bassman layout; fall through to load the updated default preset
         } else {
-          const isSingleEndedAmp = parsed.components.some((c) => c.id === 'pot_vol') && !isPushPullBassman;
+          const isSingleEndedAmp = validComponents.some((c) => c.id === 'pot_vol') && !isPushPullBassman;
+          const savedList = loadSavedCircuits();
           const matchedId = isPushPullBassman
             ? 'bassman_5f6a'
             : isSingleEndedAmp
             ? 'se_tube_amp'
-            : PRESET_CIRCUITS.some((p) => p.id === parsed.id)
+            : PRESET_CIRCUITS.some((p) => p.id === parsed.id) ||
+              savedList.some((p) => p.id === parsed.id)
             ? parsed.id
             : PRESET_CIRCUITS[0].id;
           const defaults = getDefaultSimSettingsForPreset(matchedId);
           return {
             presetId: matchedId,
             circuit: {
-              components: parsed.components,
-              wires: parsed.wires,
-              probes: parsed.probes ?? [],
+              components: validComponents,
+              wires: validWires,
+              probes: Array.isArray(parsed.probes) ? parsed.probes : [],
             },
             speed: defaults.speed,
             scopeWindow: defaults.scopeWindow,
@@ -152,7 +218,10 @@ function getInitialCircuitSetup(): {
 export default function App() {
   const [initialSetup] = useState(getInitialCircuitSetup);
   const [darkMode, setDarkMode] = useState(true);
+  const [savedCircuits, setSavedCircuits] = useState<CircuitDocument[]>(loadSavedCircuits);
   const [activePresetId, setActivePresetId] = useState<string>(initialSetup.presetId);
+  const [pendingExportFormat, setPendingExportFormat] = useState<'json' | 'asc' | 'cir' | null>(null);
+  const [exportNameInput, setExportNameInput] = useState('');
 
   // Circuit document state
   const [circuit, setCircuit] = useState<CircuitState>(initialSetup.circuit);
@@ -163,14 +232,31 @@ export default function App() {
 
   // Editor state (start in Pan / Zoom mode so dragging never moves components unintentionally)
   const [tool, setTool] = useState<EditorTool>('pan');
-  const [selectedKind, setSelectedKind] = useState<'component' | 'wire' | 'probe' | null>(null);
-  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [multiSelection, setMultiSelection] = useState<MultiSelection>(EMPTY_SELECTION);
   const [showPalette, setShowPalette] = useState(false);
   const [showInspector, setShowInspector] = useState(false);
   const [showExportMenu, setShowExportMenu] = useState(false);
+  const [showAiAssistant, setShowAiAssistant] = useState<boolean>(() => {
+    try {
+      const saved = localStorage.getItem('voltaic_ai_assistant_open');
+      if (saved === 'true') return true;
+      if (saved === 'false') return false;
+    } catch {
+      // Ignore storage errors
+    }
+    return typeof window !== 'undefined' ? window.innerWidth >= 768 : true;
+  });
 
-  // Simulation state
-  const [isRunning, setIsRunning] = useState(true);
+  useEffect(() => {
+    try {
+      localStorage.setItem('voltaic_ai_assistant_open', String(showAiAssistant));
+    } catch {
+      // Ignore storage errors
+    }
+  }, [showAiAssistant]);
+
+  // Simulation state (never auto-start; user presses Run)
+  const [isRunning, setIsRunning] = useState(false);
   const [simSpeed, setSimSpeed] = useState(initialSetup.speed);
   const [scopeWindowSec, setScopeWindowSec] = useState(initialSetup.scopeWindow);
   const [snapshot, setSnapshot] = useState<SimulationSnapshot | null>(null);
@@ -186,6 +272,11 @@ export default function App() {
   const solverRef = useRef<SolverState>(createSolverState());
   const circuitRef = useRef(circuit);
   circuitRef.current = circuit;
+  const dragOriginRef = useRef<{ compId: string; base: CircuitState } | null>(null);
+  const multiDragOriginRef = useRef<{ base: CircuitState; sel: MultiSelection; changed: boolean } | null>(null);
+  const wireDragOriginRef = useRef<{ wireId: string; base: CircuitState; changed: boolean } | null>(null);
+  const lastSuggestedNameRef = useRef<string>('');
+  const exportNameInputRef = useRef<HTMLInputElement>(null);
   const audioRef = useRef<SpeakerAudioEngine | null>(null);
   if (!audioRef.current) {
     audioRef.current = new SpeakerAudioEngine((status) => setAudioStatus(status));
@@ -218,6 +309,22 @@ export default function App() {
     else root.classList.remove('dark');
   }, [darkMode]);
 
+  // Persist saved custom circuits list
+  useEffect(() => {
+    try {
+      localStorage.setItem(SAVED_CIRCUITS_KEY, JSON.stringify(savedCircuits));
+    } catch {
+      // ignore quota errors
+    }
+  }, [savedCircuits]);
+
+  // Focus export name modal input when opened
+  useEffect(() => {
+    if (pendingExportFormat) {
+      window.setTimeout(() => exportNameInputRef.current?.focus(), 0);
+    }
+  }, [pendingExportFormat]);
+
   // Persist to localStorage
   useEffect(() => {
     try {
@@ -225,7 +332,10 @@ export default function App() {
         STORAGE_KEY,
         JSON.stringify({
           id: activePresetId,
-          name: 'Saved Circuit',
+          name:
+            PRESET_CIRCUITS.find((p) => p.id === activePresetId)?.name ??
+            savedCircuits.find((p) => p.id === activePresetId)?.name ??
+            'Saved Circuit',
           description: '',
           ...circuit,
         })
@@ -233,7 +343,7 @@ export default function App() {
     } catch {
       // ignore quota errors
     }
-  }, [circuit, activePresetId]);
+  }, [circuit, activePresetId, savedCircuits]);
 
   const commitCircuit = useCallback(
     (updater: (prev: CircuitState) => CircuitState, recordHistory = true) => {
@@ -326,10 +436,12 @@ export default function App() {
       const dt = simDelta / steps;
 
       const speakers = circuitRef.current.components.filter((c) => c.type === 'speaker');
-      const hasMelody = circuitRef.current.components.some(
-        (c) => c.type === 'ac_source' && c.params.waveform === 'melody'
+      const melodySource = circuitRef.current.components.find(
+        (c) =>
+          c.type === 'ac_source' &&
+          (c.params.waveform === 'melody' || c.params.waveform === 'sweet_child')
       );
-      const melodyNoteDur = hasMelody ? getMelodyNoteDuration(simSpeed) : 0;
+      const melodyNoteDur = melodySource ? getMelodyNoteDuration(simSpeed) : 0;
 
       const newSamples: ScopeSample[] = [];
       let latestSnap: SimulationSnapshot | null = null;
@@ -353,16 +465,21 @@ export default function App() {
           for (const sp of speakers) {
             sumI += latestSnap.componentData[sp.id]?.branchCurrent ?? 0;
           }
-          if (hasMelody) {
-            const noteIdx =
-              ((solverRef.current.melodyNoteIdx % CANON_IN_D_NOTES.length) +
-                CANON_IN_D_NOTES.length) %
-              CANON_IN_D_NOTES.length;
+          if (melodySource) {
+            const isSweetChild = melodySource.params.waveform === 'sweet_child';
+            const notes = isSweetChild ? SWEET_CHILD_NOTES : CANON_IN_D_NOTES;
+            const rawIdx = isSweetChild
+              ? solverRef.current.sweetChildNoteIdx
+              : solverRef.current.melodyNoteIdx;
+            const noteElapsed = isSweetChild
+              ? solverRef.current.sweetChildNoteElapsed
+              : solverRef.current.melodyNoteElapsed;
+            const noteIdx = ((rawIdx % notes.length) + notes.length) % notes.length;
             audioRef.current.pushSample(latestSnap.time, sumI, {
               noteIdx,
-              noteElapsed: solverRef.current.melodyNoteElapsed,
+              noteElapsed,
               noteDur: melodyNoteDur,
-              freq: CANON_IN_D_NOTES[noteIdx].freq,
+              freq: notes[noteIdx].freq,
             });
           } else {
             audioRef.current.pushSample(latestSnap.time, sumI);
@@ -392,16 +509,29 @@ export default function App() {
     const freqs = circuit.components
       .filter((c) => c.type === 'ac_source')
       .map((c) =>
-        c.params.waveform === 'melody' ? CANON_IN_D_MIN_FREQ : c.params.frequency ?? 0
+        c.params.waveform === 'melody'
+          ? CANON_IN_D_MIN_FREQ
+          : c.params.waveform === 'sweet_child'
+          ? SWEET_CHILD_MIN_FREQ
+          : c.params.waveform === 'sweep'
+          ? c.params.sweepStartHz ?? 20
+          : c.params.frequency ?? 0
       )
       .filter((f) => f > 0);
     return freqs.length > 0 ? Math.min(...freqs) : null;
   }, [circuit.components]);
 
+  const bodeResult = useMemo(
+    () => computeBodeSweep(circuit.components, circuit.wires, circuit.probes),
+    [circuit.components, circuit.wires, circuit.probes]
+  );
+
   const hasMelodySource = useMemo(
     () =>
       circuit.components.some(
-        (c) => c.type === 'ac_source' && c.params.waveform === 'melody'
+        (c) =>
+          c.type === 'ac_source' &&
+          (c.params.waveform === 'melody' || c.params.waveform === 'sweet_child')
       ),
     [circuit.components]
   );
@@ -432,11 +562,14 @@ export default function App() {
     };
   }, []);
 
-  // Load preset circuit
+  // Load preset or user-saved circuit
   const loadPreset = (presetId: string) => {
-    const preset = PRESET_CIRCUITS.find((p) => p.id === presetId);
+    const preset =
+      PRESET_CIRCUITS.find((p) => p.id === presetId) ??
+      savedCircuits.find((p) => p.id === presetId);
     if (!preset) return;
     setActivePresetId(presetId);
+    lastSuggestedNameRef.current = presetId === 'blank' ? '' : preset.name;
     const nextState: CircuitState = {
       components: structuredClone(preset.components),
       wires: structuredClone(preset.wires),
@@ -445,27 +578,48 @@ export default function App() {
     setUndoStack([]);
     setRedoStack([]);
     setCircuit(nextState);
-    setSelectedId(null);
-    setSelectedKind(null);
+    setMultiSelection(EMPTY_SELECTION);
     const { speed, scopeWindow } = getDefaultSimSettingsForPreset(presetId);
     setSimSpeed(speed);
     setScopeWindowSec(scopeWindow);
     solverRef.current = createSolverState();
+    audioRef.current?.stop();
     audioRef.current?.clearBuffer();
     setScopeSamples([]);
-    setIsRunning(true);
+    setIsRunning(false);
   };
 
   // Circuit editing handlers
   const handleAddComponent = useCallback(
     (type: ComponentType, x: number, y: number, rotation: 0 | 90 | 180 | 270 = 0) => {
+      const sx = snapToGrid(x);
+      const sy = snapToGrid(y);
+      const existing = circuitRef.current.components.find(
+        (c) => Math.round(c.x) === sx && Math.round(c.y) === sy
+      );
+
+      if (existing) {
+        if (existing.type !== type) {
+          const s = solverRef.current;
+          s.capVoltages.delete(existing.id);
+          s.indCurrents.delete(existing.id);
+          s.bulbTemp.delete(existing.id);
+          commitCircuit((prev) =>
+            replaceComponentWithWires(prev, existing.id, type, () => uid('wire'))
+          );
+        }
+        setMultiSelection({ componentIds: [existing.id], wireIds: [], probeIds: [] });
+        setTool('select');
+        return;
+      }
+
       const def = COMPONENT_CATALOG[type];
       const newComp: CircuitComponent = {
         id: uid('comp'),
         type,
         label: nextComponentLabel(type, circuitRef.current.components),
-        x: snapToGrid(x),
-        y: snapToGrid(y),
+        x: sx,
+        y: sy,
         rotation,
         params: { ...def.defaultParams },
       };
@@ -473,19 +627,117 @@ export default function App() {
         ...prev,
         components: [...prev.components, newComp],
       }));
-      setSelectedKind('component');
-      setSelectedId(newComp.id);
+      setMultiSelection({ componentIds: [newComp.id], wireIds: [], probeIds: [] });
       setTool('select');
     },
     [commitCircuit]
   );
 
-  const handleMoveComponent = useCallback((id: string, x: number, y: number) => {
-    setCircuit((prev) => ({
-      ...prev,
-      components: prev.components.map((c) => (c.id === id ? { ...c, x, y } : c)),
-    }));
+  const handleMoveComponentStart = useCallback((id: string) => {
+    dragOriginRef.current = { compId: id, base: circuitRef.current };
   }, []);
+
+  const handleMoveComponent = useCallback((id: string, x: number, y: number) => {
+    const origin = dragOriginRef.current;
+    if (origin && origin.compId === id) {
+      setCircuit(
+        transformComponentWithWires(
+          origin.base,
+          id,
+          (c) => ({ ...c, x, y }),
+          () => uid('wire')
+        )
+      );
+      return;
+    }
+    setCircuit((prev) =>
+      transformComponentWithWires(
+        prev,
+        id,
+        (c) => ({ ...c, x, y }),
+        () => uid('wire')
+      )
+    );
+  }, []);
+
+  const handleMoveComponentEnd = useCallback((id: string, moved: boolean) => {
+    const origin = dragOriginRef.current;
+    if (origin && origin.compId === id && moved) {
+      setUndoStack((u) => [...u.slice(-39), origin.base]);
+      setRedoStack([]);
+    }
+    dragOriginRef.current = null;
+  }, []);
+
+  const handleMoveSelectionStart = useCallback((sel: MultiSelection) => {
+    multiDragOriginRef.current = { base: circuitRef.current, sel, changed: false };
+  }, []);
+
+  const handleMoveSelection = useCallback((dx: number, dy: number) => {
+    const origin = multiDragOriginRef.current;
+    if (!origin) return;
+    const next = moveSelectionWithWires(
+      origin.base,
+      origin.sel,
+      dx,
+      dy,
+      () => uid('wire')
+    );
+    if (next !== origin.base) {
+      origin.changed = true;
+    }
+    setCircuit(next);
+  }, []);
+
+  const handleMoveSelectionEnd = useCallback((moved: boolean) => {
+    const origin = multiDragOriginRef.current;
+    if (origin && moved && origin.changed) {
+      setUndoStack((u) => [...u.slice(-39), origin.base]);
+      setRedoStack([]);
+    }
+    multiDragOriginRef.current = null;
+  }, []);
+
+  const handleMoveWireStart = useCallback((id: string) => {
+    wireDragOriginRef.current = { wireId: id, base: circuitRef.current, changed: false };
+  }, []);
+
+  const handleMoveWire = useCallback((id: string, targetCoord: number) => {
+    const origin = wireDragOriginRef.current;
+    const base = origin && origin.wireId === id ? origin.base : circuitRef.current;
+    const next = moveWireSegmentWithConnections(base, id, targetCoord, () => uid('wire'));
+    if (!next) return; // Hold last safe position if move would short a foreign net
+    if (origin && origin.wireId === id && next !== base) {
+      origin.changed = true;
+    }
+    setCircuit(next);
+  }, []);
+
+  const handleMoveWireEnd = useCallback((id: string, moved: boolean) => {
+    const origin = wireDragOriginRef.current;
+    if (origin && origin.wireId === id && moved && origin.changed) {
+      setUndoStack((u) => [...u.slice(-39), origin.base]);
+      setRedoStack([]);
+    }
+    wireDragOriginRef.current = null;
+  }, []);
+
+  const handleSwitchToBlankForAi = useCallback(() => {
+    const cur = circuitRef.current;
+    const hasContent =
+      cur.components.length > 0 || cur.wires.length > 0 || cur.probes.length > 0;
+    if (hasContent) {
+      commitCircuit(() => ({ components: [], wires: [], probes: [] }));
+    }
+    setActivePresetId('blank');
+    lastSuggestedNameRef.current = '';
+    setMultiSelection(EMPTY_SELECTION);
+    solverRef.current = createSolverState();
+    audioRef.current?.stop();
+    audioRef.current?.clearBuffer();
+    setScopeSamples([]);
+    setIsRunning(false);
+  }, [commitCircuit]);
 
   const handleAddWires = useCallback(
     (segments: Array<{ x1: number; y1: number; x2: number; y2: number }>) => {
@@ -504,55 +756,123 @@ export default function App() {
     [commitCircuit]
   );
 
-  const handleDeleteItem = useCallback(
+  const setSingleSelection = useCallback(
+    (kind: 'component' | 'wire' | 'probe' | null, id: string | null) => {
+      if (!kind || !id) {
+        setMultiSelection(EMPTY_SELECTION);
+        return;
+      }
+      setMultiSelection({
+        componentIds: kind === 'component' ? [id] : [],
+        wireIds: kind === 'wire' ? [id] : [],
+        probeIds: kind === 'probe' ? [id] : [],
+      });
+    },
+    []
+  );
+
+  const handleToggleSelectItem = useCallback(
     (kind: 'component' | 'wire' | 'probe', id: string) => {
-      commitCircuit((prev) => {
-        if (kind === 'component') {
-          return {
-            ...prev,
-            components: prev.components.filter((c) => c.id !== id),
-            probes: prev.probes.filter((p) => p.componentId !== id),
-          };
-        }
-        if (kind === 'wire') {
-          return {
-            ...prev,
-            wires: prev.wires.filter((w) => w.id !== id),
-          };
-        }
+      setMultiSelection((prev) => {
+        const key =
+          kind === 'component' ? 'componentIds' : kind === 'wire' ? 'wireIds' : 'probeIds';
+        const exists = prev[key].includes(id);
         return {
           ...prev,
-          probes: prev.probes.filter((p) => p.id !== id),
+          [key]: exists ? prev[key].filter((item) => item !== id) : [...prev[key], id],
         };
       });
-      if (selectedId === id) {
-        setSelectedId(null);
-        setSelectedKind(null);
-      }
     },
-    [commitCircuit, selectedId]
+    []
+  );
+
+  // Filter selection to IDs that currently exist so Undo/Redo never leaves ghost selections
+  const validSelection = useMemo<MultiSelection>(() => {
+    const compSet = new Set(circuit.components.map((c) => c.id));
+    const wireSet = new Set(circuit.wires.map((w) => w.id));
+    const probeSet = new Set(circuit.probes.map((p) => p.id));
+    return {
+      componentIds: multiSelection.componentIds.filter((id) => compSet.has(id)),
+      wireIds: multiSelection.wireIds.filter((id) => wireSet.has(id)),
+      probeIds: multiSelection.probeIds.filter((id) => probeSet.has(id)),
+    };
+  }, [multiSelection, circuit.components, circuit.wires, circuit.probes]);
+
+  const { selectedKind, selectedId } = useMemo<{
+    selectedKind: 'component' | 'wire' | 'probe' | null;
+    selectedId: string | null;
+  }>(() => {
+    const total =
+      validSelection.componentIds.length +
+      validSelection.wireIds.length +
+      validSelection.probeIds.length;
+    if (total !== 1) return { selectedKind: null, selectedId: null };
+    if (validSelection.componentIds.length === 1) {
+      return { selectedKind: 'component', selectedId: validSelection.componentIds[0] };
+    }
+    if (validSelection.wireIds.length === 1) {
+      return { selectedKind: 'wire', selectedId: validSelection.wireIds[0] };
+    }
+    return { selectedKind: 'probe', selectedId: validSelection.probeIds[0] };
+  }, [validSelection]);
+
+  const handleDeleteMany = useCallback(
+    (sel: MultiSelection) => {
+      const compSet = new Set(sel.componentIds);
+      const wireSet = new Set(sel.wireIds);
+      const probeSet = new Set(sel.probeIds);
+      if (compSet.size === 0 && wireSet.size === 0 && probeSet.size === 0) return;
+      commitCircuit((prev) => ({
+        components: prev.components.filter((c) => !compSet.has(c.id)),
+        wires: prev.wires.filter((w) => !wireSet.has(w.id)),
+        probes: prev.probes.filter(
+          (p) => !probeSet.has(p.id) && !(p.componentId && compSet.has(p.componentId))
+        ),
+      }));
+      setMultiSelection((prev) => ({
+        componentIds: prev.componentIds.filter((id) => !compSet.has(id)),
+        wireIds: prev.wireIds.filter((id) => !wireSet.has(id)),
+        probeIds: prev.probeIds.filter((id) => !probeSet.has(id)),
+      }));
+    },
+    [commitCircuit]
+  );
+
+  const handleDeleteItem = useCallback(
+    (kind: 'component' | 'wire' | 'probe', id: string) => {
+      handleDeleteMany({
+        componentIds: kind === 'component' ? [id] : [],
+        wireIds: kind === 'wire' ? [id] : [],
+        probeIds: kind === 'probe' ? [id] : [],
+      });
+    },
+    [handleDeleteMany]
   );
 
   const handleRotateComponent = useCallback(
-    (id: string) => {
-      commitCircuit((prev) => ({
-        ...prev,
-        components: prev.components.map((c) =>
-          c.id === id ? { ...c, rotation: ((c.rotation + 90) % 360) as 0 | 90 | 180 | 270 } : c
-        ),
-      }));
+    (id: string, delta: 90 | -90 = 90) => {
+      commitCircuit((prev) =>
+        transformComponentWithWires(
+          prev,
+          id,
+          (c) => ({ ...c, rotation: (((c.rotation + delta) % 360) + 360) % 360 as 0 | 90 | 180 | 270 }),
+          () => uid('wire')
+        )
+      );
     },
     [commitCircuit]
   );
 
   const handleFlipComponent = useCallback(
     (id: string) => {
-      commitCircuit((prev) => ({
-        ...prev,
-        components: prev.components.map((c) =>
-          c.id === id ? { ...c, flipX: !c.flipX } : c
-        ),
-      }));
+      commitCircuit((prev) =>
+        transformComponentWithWires(
+          prev,
+          id,
+          (c) => ({ ...c, flipX: !c.flipX }),
+          () => uid('wire')
+        )
+      );
     },
     [commitCircuit]
   );
@@ -568,6 +888,21 @@ export default function App() {
     },
     [commitCircuit]
   );
+
+  // Instantaneous momentary button state change without polluting undo history
+  const handleSetMomentaryState = useCallback((id: string, closed: boolean) => {
+    const cur = circuitRef.current;
+    const target = cur.components.find((c) => c.id === id);
+    if (!target || target.params.closed === closed) return;
+    const next: CircuitState = {
+      ...cur,
+      components: cur.components.map((c) =>
+        c.id === id ? { ...c, params: { ...c.params, closed } } : c
+      ),
+    };
+    circuitRef.current = next;
+    setCircuit(next);
+  }, []);
 
   const handleAddVoltageProbe = useCallback(
     (x: number, y: number) => {
@@ -650,6 +985,16 @@ export default function App() {
         handleRedo();
         return;
       }
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'a') {
+        e.preventDefault();
+        const cur = circuitRef.current;
+        setMultiSelection({
+          componentIds: cur.components.map((c) => c.id),
+          wireIds: cur.wires.map((w) => w.id),
+          probeIds: cur.probes.map((p) => p.id),
+        });
+        return;
+      }
 
       switch (e.key.toLowerCase()) {
         case 'h':
@@ -675,19 +1020,24 @@ export default function App() {
           setIsRunning((r) => !r);
           break;
         case 'r':
-          if (selectedKind === 'component' && selectedId && tool === 'select') {
+          if (selectedKind === 'component' && selectedId && (tool === 'select' || tool === 'pan')) {
             handleRotateComponent(selectedId);
           }
           break;
         case 'f':
-          if (selectedKind === 'component' && selectedId && tool === 'select') {
+          if (selectedKind === 'component' && selectedId && (tool === 'select' || tool === 'pan')) {
             handleFlipComponent(selectedId);
           }
           break;
         case 'delete':
         case 'backspace':
-          if (selectedKind && selectedId) {
-            handleDeleteItem(selectedKind, selectedId);
+          if (
+            validSelection.componentIds.length +
+              validSelection.wireIds.length +
+              validSelection.probeIds.length >
+            0
+          ) {
+            handleDeleteMany(validSelection);
           }
           break;
       }
@@ -699,16 +1049,22 @@ export default function App() {
     handleRedo,
     selectedKind,
     selectedId,
+    validSelection,
     tool,
     handleRotateComponent,
     handleFlipComponent,
-    handleDeleteItem,
+    handleDeleteMany,
   ]);
 
   // Export (JSON, LTspice .asc Schematic, LTspice .cir Netlist) & Import
-  const buildCurrentDoc = (): CircuitDocument => ({
-    id: activePresetId,
-    name: PRESET_CIRCUITS.find((p) => p.id === activePresetId)?.name ?? 'Custom Circuit',
+  const getActiveCircuitName = (): string =>
+    PRESET_CIRCUITS.find((p) => p.id === activePresetId)?.name ??
+    savedCircuits.find((p) => p.id === activePresetId)?.name ??
+    'Custom Circuit';
+
+  const buildCurrentDoc = (overrideId?: string, overrideName?: string): CircuitDocument => ({
+    id: overrideId ?? activePresetId,
+    name: overrideName ?? getActiveCircuitName(),
     description: 'Exported from Voltaic Lab',
     ...circuit,
   });
@@ -724,23 +1080,75 @@ export default function App() {
     setShowExportMenu(false);
   };
 
-  const handleExportJson = () => {
-    const doc = buildCurrentDoc();
+  const executeExport = (format: 'json' | 'asc' | 'cir', doc: CircuitDocument) => {
     const slug = doc.name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'circuit';
-    triggerDownload(JSON.stringify(doc, null, 2), `${slug}.json`, 'application/json');
+    if (format === 'json') {
+      triggerDownload(JSON.stringify(doc, null, 2), `${slug}.json`, 'application/json');
+    } else if (format === 'asc') {
+      triggerDownload(exportToLtspiceAsc(doc), `${slug}.asc`, 'text/plain;charset=utf-8');
+    } else {
+      triggerDownload(exportToLtspiceCir(doc), `${slug}.cir`, 'text/plain;charset=utf-8');
+    }
   };
 
-  const handleExportLtspiceAsc = () => {
-    const doc = buildCurrentDoc();
-    const slug = doc.name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'circuit';
-    triggerDownload(exportToLtspiceAsc(doc), `${slug}.asc`, 'text/plain;charset=utf-8');
+  const requestExport = (format: 'json' | 'asc' | 'cir') => {
+    setShowExportMenu(false);
+    if (activePresetId === 'blank') {
+      setExportNameInput(lastSuggestedNameRef.current);
+      setPendingExportFormat(format);
+      return;
+    }
+    if (savedCircuits.some((p) => p.id === activePresetId)) {
+      setSavedCircuits((prev) =>
+        prev.map((item) =>
+          item.id === activePresetId
+            ? {
+                ...item,
+                components: structuredClone(circuit.components),
+                wires: structuredClone(circuit.wires),
+                probes: structuredClone(circuit.probes),
+              }
+            : item
+        )
+      );
+    }
+    executeExport(format, buildCurrentDoc());
   };
 
-  const handleExportLtspiceCir = () => {
-    const doc = buildCurrentDoc();
-    const slug = doc.name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'circuit';
-    triggerDownload(exportToLtspiceCir(doc), `${slug}.cir`, 'text/plain;charset=utf-8');
+  const handleConfirmNamedExport = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!pendingExportFormat) return;
+    const cleanName = exportNameInput.trim();
+    if (!cleanName) return;
+
+    const newId = `custom_${Date.now()}`;
+    const doc = buildCurrentDoc(newId, cleanName);
+    const format = pendingExportFormat;
+    setPendingExportFormat(null);
+    setExportNameInput('');
+
+    // 1. Download file with chosen name
+    executeExport(format, doc);
+
+    // 2. Add to saved circuits list with that name and select it
+    setSavedCircuits((prev) => [
+      ...prev,
+      {
+        id: newId,
+        name: cleanName,
+        description: 'Saved custom circuit',
+        components: structuredClone(circuit.components),
+        wires: structuredClone(circuit.wires),
+        probes: structuredClone(circuit.probes),
+      },
+    ]);
+    setActivePresetId(newId);
+    lastSuggestedNameRef.current = cleanName;
   };
+
+  const handleExportJson = () => requestExport('json');
+  const handleExportLtspiceAsc = () => requestExport('asc');
+  const handleExportLtspiceCir = () => requestExport('cir');
 
   const handleImportJson = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -755,8 +1163,12 @@ export default function App() {
             wires: parsed.wires,
             probes: parsed.probes ?? [],
           }));
+          setMultiSelection(EMPTY_SELECTION);
           solverRef.current = createSolverState();
+          audioRef.current?.stop();
+          audioRef.current?.clearBuffer();
           setScopeSamples([]);
+          setIsRunning(false);
         }
       } catch {
         // ignore invalid json
@@ -818,11 +1230,22 @@ export default function App() {
             className="w-full min-w-0 max-w-[140px] sm:max-w-xs px-2 sm:px-2.5 py-1.5 text-xs font-medium bg-slate-50 dark:bg-[#0B0E14] border border-slate-200 dark:border-slate-800 rounded text-slate-800 dark:text-slate-100 focus:outline-none focus:border-cyan-500 truncate"
             aria-label="Load Preset Circuit"
           >
-            {PRESET_CIRCUITS.map((p) => (
-              <option key={p.id} value={p.id}>
-                {p.name}
-              </option>
-            ))}
+            <optgroup label="Presets">
+              {PRESET_CIRCUITS.map((p) => (
+                <option key={p.id} value={p.id}>
+                  {p.name}
+                </option>
+              ))}
+            </optgroup>
+            {savedCircuits.length > 0 && (
+              <optgroup label="Saved Circuits">
+                {savedCircuits.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.name}
+                  </option>
+                ))}
+              </optgroup>
+            )}
           </select>
 
           <div className="hidden md:block w-px h-5 bg-slate-200 dark:bg-slate-800 mx-1" />
@@ -994,6 +1417,21 @@ export default function App() {
           )}
 
           <button
+            onClick={() => setShowAiAssistant((o) => !o)}
+            className={`hidden md:flex px-2 py-1.5 rounded text-xs font-medium items-center gap-1 border transition-colors whitespace-nowrap ${
+              showAiAssistant
+                ? 'bg-cyan-500/15 border-cyan-500/40 text-cyan-600 dark:text-cyan-400'
+                : 'border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+            }`}
+            title={showAiAssistant ? 'Fold AI Circuit Assistant' : 'Open AI Circuit Assistant'}
+            aria-label={showAiAssistant ? 'Fold AI Circuit Assistant' : 'Open AI Circuit Assistant'}
+            aria-expanded={showAiAssistant}
+          >
+            <Sparkles className="w-3.5 h-3.5 shrink-0" />
+            <span>AI</span>
+          </button>
+
+          <button
             onClick={() => setDarkMode((d) => !d)}
             className="hidden sm:flex p-1.5 rounded border border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
             title="Toggle Light / Dark Theme"
@@ -1048,25 +1486,55 @@ export default function App() {
             ))}
           </select>
         </label>
-        <span className="font-mono text-[11px] text-slate-500 dark:text-slate-400 truncate">
-          t = {formatTime(snapshot?.time ?? 0)}
-        </span>
+        <div className="flex items-center gap-2 min-w-0">
+          <span className="font-mono text-[11px] text-slate-500 dark:text-slate-400 truncate">
+            t = {formatTime(snapshot?.time ?? 0)}
+          </span>
+          <button
+            onClick={() => setShowAiAssistant((o) => !o)}
+            className={`px-2 py-1 rounded text-[11px] font-medium flex items-center gap-1 border transition-colors shrink-0 ${
+              showAiAssistant
+                ? 'bg-cyan-500/15 border-cyan-500/40 text-cyan-600 dark:text-cyan-400'
+                : 'border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+            }`}
+            title={showAiAssistant ? 'Fold AI Circuit Assistant' : 'Open AI Circuit Assistant'}
+            aria-label={showAiAssistant ? 'Fold AI Circuit Assistant' : 'Open AI Circuit Assistant'}
+            aria-expanded={showAiAssistant}
+          >
+            <Sparkles className="w-3 h-3 shrink-0" />
+            <span>AI</span>
+          </button>
+        </div>
       </div>
+
+      {/* AI Circuit Assistant Prompt Bar (foldable) */}
+      <AiAssistantBar
+        isOpen={showAiAssistant}
+        onClose={() => setShowAiAssistant(false)}
+        onSwitchToBlank={handleSwitchToBlankForAi}
+        currentCircuit={circuit}
+        onApplyCircuit={(result) => {
+          commitCircuit(() => ({
+            components: result.components,
+            wires: result.wires,
+            probes: result.probes,
+          }));
+          if (result.name) {
+            lastSuggestedNameRef.current = result.name;
+          }
+          setMultiSelection(EMPTY_SELECTION);
+          solverRef.current = createSolverState();
+          audioRef.current?.stop();
+          audioRef.current?.clearBuffer();
+          setScopeSamples([]);
+          setIsRunning(false);
+        }}
+      />
 
       {/* Main Workbench + Bottom Oscilloscope */}
       <div className="flex-1 flex flex-col min-h-0 relative">
-        <div className="flex-1 flex min-h-0 relative">
-          {/* Mobile Backdrop when either drawer is open */}
-          {(showPalette || showInspector) && (
-            <div
-              onClick={() => {
-                setShowPalette(false);
-                setShowInspector(false);
-              }}
-              className="fixed inset-0 z-30 lg:hidden bg-black/15"
-            />
-          )}
-
+        <div className="flex-1 flex flex-col min-h-0 relative">
+          <div className="flex-1 flex min-h-0">
           {/* Left Palette: docked on desktop (lg:), slide-over drawer on mobile/tablet */}
           <div
             className={`${
@@ -1091,17 +1559,29 @@ export default function App() {
             tool={tool}
             selectedId={selectedId}
             selectedKind={selectedKind}
+            multiSelection={validSelection}
             isRunning={isRunning}
             fitKey={activePresetId}
-            onSelect={(kind, id) => {
-              setSelectedKind(kind);
-              setSelectedId(id);
-            }}
+            onSelect={setSingleSelection}
+            onSetSelection={setMultiSelection}
+            onToggleSelectItem={handleToggleSelectItem}
+            onMoveComponentStart={handleMoveComponentStart}
             onMoveComponent={handleMoveComponent}
+            onMoveComponentEnd={handleMoveComponentEnd}
+            onMoveSelectionStart={handleMoveSelectionStart}
+            onMoveSelection={handleMoveSelection}
+            onMoveSelectionEnd={handleMoveSelectionEnd}
+            onMoveWireStart={handleMoveWireStart}
+            onMoveWire={handleMoveWire}
+            onMoveWireEnd={handleMoveWireEnd}
+            onRotateComponent={handleRotateComponent}
+            onFlipComponent={handleFlipComponent}
             onAddComponent={handleAddComponent}
             onAddWires={handleAddWires}
             onDeleteItem={handleDeleteItem}
+            onDeleteMany={handleDeleteMany}
             onToggleSwitch={handleToggleSwitch}
+            onSetMomentaryState={handleSetMomentaryState}
             onAddVoltageProbe={handleAddVoltageProbe}
             onAddCurrentProbe={handleAddCurrentProbe}
             onCancelTool={() => setTool('pan')}
@@ -1110,12 +1590,13 @@ export default function App() {
               setShowInspector(true);
               setShowPalette(false);
             }}
+            inspectorOpen={showInspector}
           />
 
-          {/* Right Inspector: docked on desktop (lg:), slide-over drawer on mobile/tablet */}
+          {/* Right Inspector: docked on desktop (lg:), slide-over above oscilloscope on mobile/tablet */}
           <div
             className={`${
-              showInspector ? 'fixed inset-y-0 right-0 z-40 shadow-2xl' : 'hidden'
+              showInspector ? 'absolute inset-y-0 right-0 z-40 shadow-2xl' : 'hidden'
             } lg:static lg:block lg:z-auto`}
           >
             <InspectorPanel
@@ -1123,6 +1604,7 @@ export default function App() {
               selectedComponent={selectedComponent}
               selectedProbe={selectedProbe}
               selectedWireId={selectedKind === 'wire' ? selectedId : null}
+              multiSelection={validSelection}
               probes={circuit.probes}
               snapshot={snapshot}
               scopeSamples={scopeSamples}
@@ -1143,9 +1625,12 @@ export default function App() {
                   ),
                 }))
               }
+              onSetMomentaryState={handleSetMomentaryState}
               onRotateComponent={handleRotateComponent}
               onFlipComponent={handleFlipComponent}
               onDeleteItem={handleDeleteItem}
+              onDeleteMany={handleDeleteMany}
+              onClearSelection={() => setMultiSelection(EMPTY_SELECTION)}
               onAddCurrentProbe={handleAddCurrentProbe}
               onUpdateProbe={(id, patch) =>
                 commitCircuit((prev) => ({
@@ -1153,13 +1638,60 @@ export default function App() {
                   probes: prev.probes.map((p) => (p.id === id ? { ...p, ...patch } : p)),
                 }))
               }
-              onSelectProbe={(id) => {
-                setSelectedKind('probe');
-                setSelectedId(id);
-              }}
+              onSelectProbe={(id) => setSingleSelection('probe', id)}
               onClose={() => setShowInspector(false)}
             />
           </div>
+        </div>
+
+        {/* Portable / Mobile Always-Visible Horizontal Mode Bar (above Oscilloscope) */}
+        <nav
+          aria-label="Editor Modes"
+          className="lg:hidden shrink-0 bg-white dark:bg-[#111622] border-t border-slate-200 dark:border-slate-800 px-1 py-0.5 select-none"
+        >
+          {tool in COMPONENT_CATALOG && (
+            <div className="mb-0.5 flex items-center justify-between gap-2 px-1.5 py-0.5 rounded bg-cyan-500/15 border border-cyan-500/40 text-cyan-700 dark:text-cyan-300 text-[9.5px] leading-none">
+              <span className="font-medium truncate">
+                Placing: <span className="font-semibold">{COMPONENT_CATALOG[tool as ComponentType].name}</span>
+              </span>
+              <button
+                type="button"
+                onClick={() => setTool('pan')}
+                className="flex items-center gap-0.5 px-1 py-0.5 rounded bg-cyan-500/20 hover:bg-cyan-500/35 text-[9px] font-semibold shrink-0"
+                aria-label="Exit placement mode"
+              >
+                <X className="w-2.5 h-2.5" />
+                <span>Done</span>
+              </button>
+            </div>
+          )}
+          <div className="flex items-center gap-0.5 sm:gap-1 overflow-x-auto">
+            {TOOL_BUTTONS.map((btn) => {
+              const Icon = btn.icon;
+              const active = tool === btn.id;
+              const isDelete = btn.id === 'delete';
+              return (
+                <button
+                  key={btn.id}
+                  type="button"
+                  aria-pressed={active}
+                  onClick={() => setTool((prev) => (prev === btn.id && btn.id !== 'pan' ? 'pan' : btn.id))}
+                  className={`flex-1 min-w-fit flex flex-row items-center justify-center gap-1 py-0.5 px-1.5 rounded text-[10px] font-medium leading-none transition-colors whitespace-nowrap ${
+                    active
+                      ? isDelete
+                        ? 'bg-rose-500/15 text-rose-600 dark:text-rose-400 ring-1 ring-rose-500/40'
+                        : 'bg-cyan-500/15 text-cyan-600 dark:text-cyan-400 ring-1 ring-cyan-500/40'
+                      : 'text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800/70'
+                  }`}
+                  title={`${btn.label} (${btn.shortcut})`}
+                >
+                  <Icon className="w-3 h-3 shrink-0" />
+                  <span>{btn.shortLabel}</span>
+                </button>
+              );
+            })}
+          </div>
+        </nav>
         </div>
 
         <Oscilloscope
@@ -1168,8 +1700,56 @@ export default function App() {
           timeWindowSec={scopeWindowSec}
           onChangeTimeWindow={setScopeWindowSec}
           onClearSamples={() => setScopeSamples([])}
+          bodeResult={bodeResult}
         />
       </div>
+
+      {/* Name Circuit Modal when downloading from Blank Canvas */}
+      {pendingExportFormat && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-xs p-4"
+          onClick={() => setPendingExportFormat(null)}
+        >
+          <form
+            onSubmit={handleConfirmNamedExport}
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-sm rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#111622] p-4 shadow-2xl"
+          >
+            <h2 className="text-sm font-semibold text-slate-900 dark:text-white">
+              Name your circuit
+            </h2>
+            <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+              Your .{pendingExportFormat} file will download and this circuit will be added to your circuit list.
+            </p>
+            <input
+              ref={exportNameInputRef}
+              type="text"
+              value={exportNameInput}
+              onChange={(e) => setExportNameInput(e.target.value)}
+              maxLength={60}
+              placeholder="e.g. My Tube Preamp"
+              className="mt-3 w-full px-2.5 py-2 text-xs rounded border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-[#0B0E14] text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none focus:border-cyan-500"
+              aria-label="Circuit Name"
+            />
+            <div className="mt-3 flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setPendingExportFormat(null)}
+                className="px-3 py-1.5 rounded text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={exportNameInput.trim().length === 0}
+                className="px-3 py-1.5 rounded text-xs font-semibold bg-cyan-500 hover:bg-cyan-400 disabled:bg-slate-200 dark:disabled:bg-slate-800 disabled:text-slate-500 text-slate-950 transition-colors"
+              >
+                Download & Save
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
     </div>
   );
 }

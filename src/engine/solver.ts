@@ -23,6 +23,9 @@ export interface SolverState {
   melodyNoteIdx: number;
   melodyNoteElapsed: number;
   melodyPhaseOffset: number;
+  sweetChildNoteIdx: number;
+  sweetChildNoteElapsed: number;
+  sweetChildPhaseOffset: number;
   lastSnapshot: SimulationSnapshot | null;
 }
 
@@ -36,6 +39,9 @@ export function createSolverState(): SolverState {
     melodyNoteIdx: 0,
     melodyNoteElapsed: 0,
     melodyPhaseOffset: 0,
+    sweetChildNoteIdx: 0,
+    sweetChildNoteElapsed: 0,
+    sweetChildPhaseOffset: 0,
     lastSnapshot: null,
   };
 }
@@ -198,8 +204,13 @@ function deterministicNoise(seedStr: string, time: number): number {
   return (nextRand(1) + nextRand(2) + nextRand(3)) / 3;
 }
 
+export interface MelodyNote {
+  name: string;
+  freq: number;
+}
+
 // Pachelbel's Canon in D (32-note arpeggiated sequence in D major, equal temperament A4 = 440 Hz)
-export const CANON_IN_D_NOTES: ReadonlyArray<{ name: string; freq: number }> = [
+export const CANON_IN_D_NOTES: ReadonlyArray<MelodyNote> = [
   { name: 'D5', freq: 587.33 },
   { name: 'F#4', freq: 369.99 },
   { name: 'A4', freq: 440.0 },
@@ -235,6 +246,33 @@ export const CANON_IN_D_NOTES: ReadonlyArray<{ name: string; freq: number }> = [
 ];
 export const CANON_IN_D_MIN_FREQ = 220.0;
 
+const SCOM_BAR = (bass: MelodyNote): ReadonlyArray<MelodyNote> => [
+  bass,
+  { name: 'D5', freq: 587.33 },
+  { name: 'A4', freq: 440.0 },
+  { name: 'G4', freq: 392.0 },
+  { name: 'G5', freq: 783.99 },
+  { name: 'A4', freq: 440.0 },
+  { name: 'F#5', freq: 739.99 },
+  { name: 'A4', freq: 440.0 },
+];
+const SCOM_D4: MelodyNote = { name: 'D4', freq: 293.66 };
+const SCOM_E4: MelodyNote = { name: 'E4', freq: 329.63 };
+const SCOM_G4: MelodyNote = { name: 'G4', freq: 392.0 };
+
+// Sweet Child O' Mine - first 8 measures (64 notes, equal temperament A4 = 440 Hz)
+export const SWEET_CHILD_NOTES: ReadonlyArray<MelodyNote> = [
+  ...SCOM_BAR(SCOM_D4),
+  ...SCOM_BAR(SCOM_D4),
+  ...SCOM_BAR(SCOM_E4),
+  ...SCOM_BAR(SCOM_E4),
+  ...SCOM_BAR(SCOM_G4),
+  ...SCOM_BAR(SCOM_G4),
+  ...SCOM_BAR(SCOM_D4),
+  ...SCOM_BAR(SCOM_D4),
+];
+export const SWEET_CHILD_MIN_FREQ = 293.66;
+
 /**
  * Compute per-note duration (in simulation seconds) adapted to simSpeed so the melody
  * plays around ~0.5 s/note in wall-clock time while staying >= 14 ms (enough clean
@@ -250,9 +288,10 @@ function advanceMelodyPosition(
   noteElapsed: number,
   phaseOffset: number,
   dt: number,
-  noteDur: number
+  noteDur: number,
+  notes: ReadonlyArray<MelodyNote>
 ): { noteIdx: number; noteElapsed: number; phaseOffset: number } {
-  const len = CANON_IN_D_NOTES.length;
+  const len = notes.length;
   let idx = ((noteIdx % len) + len) % len;
   let phase = phaseOffset;
   let elapsed = noteElapsed + Math.max(0, dt);
@@ -260,17 +299,43 @@ function advanceMelodyPosition(
   // If simSpeed was lowered mid-note so elapsed time already exceeds the shorter noteDur,
   // wrap cleanly to the start of the next note while preserving exact phase continuity.
   if (noteElapsed >= noteDur) {
-    phase = (phase + 2 * Math.PI * CANON_IN_D_NOTES[idx].freq * noteElapsed) % (2 * Math.PI);
+    phase = (phase + 2 * Math.PI * notes[idx].freq * noteElapsed) % (2 * Math.PI);
     idx = (idx + 1) % len;
     elapsed = Math.max(0, dt);
   }
 
   while (elapsed >= noteDur) {
-    phase = (phase + 2 * Math.PI * CANON_IN_D_NOTES[idx].freq * noteDur) % (2 * Math.PI);
+    phase = (phase + 2 * Math.PI * notes[idx].freq * noteDur) % (2 * Math.PI);
     elapsed -= noteDur;
     idx = (idx + 1) % len;
   }
   return { noteIdx: idx, noteElapsed: elapsed, phaseOffset: phase };
+}
+
+function advanceSolverMelodies(state: SolverState, dt: number, noteDur: number): void {
+  const nextCanon = advanceMelodyPosition(
+    state.melodyNoteIdx,
+    state.melodyNoteElapsed,
+    state.melodyPhaseOffset,
+    dt,
+    noteDur,
+    CANON_IN_D_NOTES
+  );
+  state.melodyNoteIdx = nextCanon.noteIdx;
+  state.melodyNoteElapsed = nextCanon.noteElapsed;
+  state.melodyPhaseOffset = nextCanon.phaseOffset;
+
+  const nextSweet = advanceMelodyPosition(
+    state.sweetChildNoteIdx,
+    state.sweetChildNoteElapsed,
+    state.sweetChildPhaseOffset,
+    dt,
+    noteDur,
+    SWEET_CHILD_NOTES
+  );
+  state.sweetChildNoteIdx = nextSweet.noteIdx;
+  state.sweetChildNoteElapsed = nextSweet.noteElapsed;
+  state.sweetChildPhaseOffset = nextSweet.phaseOffset;
 }
 
 function evalSourceVoltage(
@@ -290,18 +355,28 @@ function evalSourceVoltage(
   const waveform: WaveformType = comp.params.waveform ?? 'sine';
 
   let norm = 0;
-  if (waveform === 'melody') {
-    const pos = advanceMelodyPosition(
-      state.melodyNoteIdx,
-      state.melodyNoteElapsed,
-      state.melodyPhaseOffset,
-      dt,
-      melodyNoteDur
-    );
+  if (waveform === 'melody' || waveform === 'sweet_child') {
+    const notes = waveform === 'sweet_child' ? SWEET_CHILD_NOTES : CANON_IN_D_NOTES;
+    const pos =
+      waveform === 'sweet_child'
+        ? advanceMelodyPosition(
+            state.sweetChildNoteIdx,
+            state.sweetChildNoteElapsed,
+            state.sweetChildPhaseOffset,
+            dt,
+            melodyNoteDur,
+            notes
+          )
+        : advanceMelodyPosition(
+            state.melodyNoteIdx,
+            state.melodyNoteElapsed,
+            state.melodyPhaseOffset,
+            dt,
+            melodyNoteDur,
+            notes
+          );
     const totalPhase =
-      pos.phaseOffset +
-      2 * Math.PI * CANON_IN_D_NOTES[pos.noteIdx].freq * pos.noteElapsed +
-      phaseRad;
+      pos.phaseOffset + 2 * Math.PI * notes[pos.noteIdx].freq * pos.noteElapsed + phaseRad;
     // Scale attack/release shaping proportionally for short slow-speed notes
     const attackDur = Math.min(0.01, melodyNoteDur * 0.12);
     const releaseDur = Math.min(0.025, melodyNoteDur * 0.15);
@@ -309,6 +384,14 @@ function evalSourceVoltage(
     const release = releaseDur > 0 ? Math.min(1, (melodyNoteDur - pos.noteElapsed) / releaseDur) : 1;
     const env = Math.max(0, Math.min(attack, release));
     norm = Math.sin(totalPhase) * env;
+  } else if (waveform === 'sweep') {
+    const fStart = Math.max(0.1, comp.params.sweepStartHz ?? 20);
+    const fStop = Math.max(fStart * 1.01, comp.params.sweepStopHz ?? 20000);
+    const dur = Math.max(0.01, comp.params.sweepDuration ?? 0.5);
+    const tLoc = ((time % dur) + dur) % dur;
+    const k = Math.log(fStop / fStart) / dur;
+    const theta = 2 * Math.PI * fStart * ((Math.exp(k * tLoc) - 1) / k) + phaseRad;
+    norm = Math.sin(theta);
   } else {
     const theta = 2 * Math.PI * freq * time + phaseRad;
     const cyc = ((theta / (2 * Math.PI)) % 1 + 1) % 1;
@@ -390,6 +473,93 @@ function evalTriodeCurrents(
   return { ip, ig };
 }
 
+// Koren pentode / beam power tube model (G1=control grid, G2=screen grid, P=plate, K=cathode/G3)
+export function evalPentodeCurrents(
+  vpk: number,
+  vg2k: number,
+  vg1k: number,
+  mu: number,
+  kp: number,
+  kvb: number,
+  kg1: number,
+  kg2: number,
+  ex: number
+): { ip: number; ig2: number; ig1: number } {
+  const safeVpk = Math.max(0, vpk);
+  const safeVg2k = Math.max(0, vg2k);
+  const safeMu = Math.max(1, mu);
+  const safeKp = Math.max(1, kp);
+  const safeKvb = Math.max(1, kvb);
+  const safeKg1 = Math.max(1, kg1);
+  const safeKg2 = Math.max(1, kg2);
+
+  let ip = 0;
+  let ig2 = 0;
+  if (safeVg2k > 1e-6) {
+    const inner = safeKp * (1 / safeMu + vg1k / safeVg2k);
+    let e1: number;
+    if (inner > 40) {
+      e1 = (safeVg2k / safeKp) * inner;
+    } else if (inner < -40) {
+      e1 = 0;
+    } else {
+      e1 = (safeVg2k / safeKp) * Math.log(1 + Math.exp(inner));
+    }
+    if (e1 > 0) {
+      const iSpace = Math.pow(e1, ex);
+      if (safeVpk > 1e-6) {
+        ip = (iSpace / safeKg1) * Math.atan(safeVpk / safeKvb);
+      }
+      // Smooth screen current rise when plate drops below the knee region
+      const kneeNorm = (2 / Math.PI) * Math.atan(safeVpk / safeKvb);
+      const kneeBoost = 1.6 - 0.6 * kneeNorm;
+      ig2 = (iSpace / safeKg2) * kneeBoost;
+    }
+  }
+
+  // Control grid conduction diode when G1 goes positive relative to cathode
+  const vt = 0.1;
+  let ig1 = 0;
+  if (vg1k > 0) {
+    const x = vg1k / vt;
+    if (x > 10) {
+      const e10 = Math.exp(10);
+      ig1 = 1e-4 * (e10 * (1 + (x - 10)) - 1);
+    } else {
+      ig1 = 1e-4 * (Math.exp(x) - 1);
+    }
+  }
+  return { ip, ig2, ig1 };
+}
+
+export function evalOpamp(
+  vd: number,
+  gain: number,
+  railPos: number,
+  railNeg: number
+): { vTarget: number; dv: number; u: number } {
+  const safeGain = Math.max(10, gain);
+  const vMin = Math.min(railNeg, railPos - 0.2);
+  const vMax = Math.max(railPos, vMin + 0.2);
+  const vMid = 0.5 * (vMax + vMin);
+  const vHalf = 0.5 * (vMax - vMin);
+  const u = (safeGain * vd - vMid) / vHalf;
+  if (u > 18) {
+    return { vTarget: vMax, dv: 0, u };
+  }
+  if (u < -18) {
+    return { vTarget: vMin, dv: 0, u };
+  }
+  const t = Math.tanh(u);
+  const cu = Math.cosh(u);
+  const sech2 = 1 / (cu * cu);
+  return {
+    vTarget: vMid + vHalf * t,
+    dv: safeGain * sech2,
+    u,
+  };
+}
+
 function solveLinearSystem(A: Float64Array[], b: Float64Array, n: number): Float64Array | null {
   const x = new Float64Array(n);
   // Gaussian elimination with partial pivoting
@@ -462,16 +632,7 @@ export function stepSimulation(
   const dim = N + M;
   if (dim === 0) {
     state.time = nextTime;
-    const nextMelody = advanceMelodyPosition(
-      state.melodyNoteIdx,
-      state.melodyNoteElapsed,
-      state.melodyPhaseOffset,
-      dt,
-      melodyNoteDur
-    );
-    state.melodyNoteIdx = nextMelody.noteIdx;
-    state.melodyNoteElapsed = nextMelody.noteElapsed;
-    state.melodyPhaseOffset = nextMelody.phaseOffset;
+    advanceSolverMelodies(state, dt, melodyNoteDur);
     const emptySnap: SimulationSnapshot = {
       time: nextTime,
       nodeVoltages: {},
@@ -500,6 +661,7 @@ export function stepSimulation(
   // Keep track of limited junction voltages for NR stability
   const prevDiodeV = new Map<string, number>();
   const prevBjtV = new Map<string, [number, number]>();
+  const prevOpampVd = new Map<string, number>();
 
   // Pre-seed nonlinear junction voltages from previous node voltages
   for (const c of components) {
@@ -510,6 +672,8 @@ export function stepSimulation(
     } else if (c.type === 'bjt_npn' || c.type === 'bjt_pnp') {
       const p = c.type === 'bjt_npn' ? 1 : -1;
       prevBjtV.set(c.id, [p * (vAt(nodes[0]) - vAt(nodes[2])), p * (vAt(nodes[0]) - vAt(nodes[1]))]);
+    } else if (c.type === 'opamp') {
+      prevOpampVd.set(c.id, vAt(nodes[0]) - vAt(nodes[1]));
     }
   }
 
@@ -547,6 +711,33 @@ export function stepSimulation(
       if (nr < 0) continue;
       let jv = 0;
       for (let c = 0; c < 3; c++) {
+        jv += jac[r][c] * vNodes[c];
+        const nc = idx(nodes[c]);
+        if (nc >= 0) {
+          A[nr][nc] += jac[r][c];
+        }
+      }
+      b[nr] += jv - currents[r];
+    }
+  };
+
+  // Stamp a 4-terminal nonlinear device via its 4x4 Jacobian and operating currents
+  const stamp4Terminal = (
+    nodes: number[],
+    vNodes: [number, number, number, number],
+    currents: [number, number, number, number],
+    jac: [
+      [number, number, number, number],
+      [number, number, number, number],
+      [number, number, number, number],
+      [number, number, number, number]
+    ]
+  ) => {
+    for (let r = 0; r < 4; r++) {
+      const nr = idx(nodes[r]);
+      if (nr < 0) continue;
+      let jv = 0;
+      for (let c = 0; c < 4; c++) {
         jv += jac[r][c] * vNodes[c];
         const nc = idx(nodes[c]);
         if (nc >= 0) {
@@ -613,8 +804,10 @@ export function stepSimulation(
           break;
         }
 
-        case 'switch': {
-          const closed = c.params.closed ?? true;
+        case 'switch':
+        case 'push_button': {
+          const defaultClosed = c.type === 'push_button' ? Boolean(c.params.normallyClosed) : true;
+          const closed = c.params.closed ?? defaultClosed;
           stampG(nodes[0], nodes[1], closed ? 1e3 : 1e-10);
           break;
         }
@@ -911,6 +1104,102 @@ export function stepSimulation(
           );
           break;
         }
+
+        case 'pentode': {
+          // Terminals: G1 (0), G2 (1), P (2), K (3)
+          const mu = c.params.mu ?? 11;
+          const kp = c.params.korenKp ?? 60;
+          const kvb = c.params.korenKvb ?? 24;
+          const kg1 = c.params.korenKg1 ?? 650;
+          const kg2 = c.params.korenKg2 ?? 2700;
+          const ex = c.params.korenEx ?? 1.35;
+
+          const vG1 = vNode(nodes[0]);
+          const vG2 = vNode(nodes[1]);
+          const vP = vNode(nodes[2]);
+          const vK = vNode(nodes[3]);
+          const vpk = vP - vK;
+          const vg2k = vG2 - vK;
+          const vg1k = vG1 - vK;
+
+          const base = evalPentodeCurrents(vpk, vg2k, vg1k, mu, kp, kvb, kg1, kg2, ex);
+          const eps = 1e-4;
+          const dG1 = evalPentodeCurrents(vpk, vg2k, vg1k + eps, mu, kp, kvb, kg1, kg2, ex);
+          const dG2 = evalPentodeCurrents(vpk, vg2k + eps, vg1k, mu, kp, kvb, kg1, kg2, ex);
+          const dP = evalPentodeCurrents(vpk + eps, vg2k, vg1k, mu, kp, kvb, kg1, kg2, ex);
+
+          const g11 = (dG1.ig1 - base.ig1) / eps + 1e-11;
+          const g21 = (dG1.ig2 - base.ig2) / eps;
+          const g22 = (dG2.ig2 - base.ig2) / eps + 1e-10;
+          const g2p = (dP.ig2 - base.ig2) / eps;
+          const gp1 = (dG1.ip - base.ip) / eps;
+          const gp2 = (dG2.ip - base.ip) / eps;
+          const gpp = (dP.ip - base.ip) / eps + 1e-10;
+
+          const iG1 = base.ig1 + 1e-11 * vg1k;
+          const iG2 = base.ig2 + 1e-10 * vg2k;
+          const iP = base.ip + 1e-10 * vpk;
+          const iK = -(iG1 + iG2 + iP);
+
+          const g1k = -g11;
+          const g2k = -(g21 + g22 + g2p);
+          const gpk = -(gp1 + gp2 + gpp);
+
+          stamp4Terminal(
+            nodes,
+            [vG1, vG2, vP, vK],
+            [iG1, iG2, iP, iK],
+            [
+              [g11, 0, 0, g1k],
+              [g21, g22, g2p, g2k],
+              [gp1, gp2, gpp, gpk],
+              [-(g11 + g21 + gp1), -(g22 + gp2), -(g2p + gpp), -(g1k + g2k + gpk)],
+            ]
+          );
+          break;
+        }
+
+        case 'opamp': {
+          // Terminals: IN+ (0), IN- (1), OUT (2)
+          const gain = Math.max(10, c.params.openLoopGain ?? 1e5);
+          const railPos = c.params.railPos ?? 15;
+          const railNeg = c.params.railNeg ?? -15;
+          const gOut = 1 / Math.max(1, c.params.outputResistance ?? 50);
+          const gIn = 1 / Math.max(1e3, c.params.inputImpedance ?? 1e7);
+
+          const vP = vNode(nodes[0]);
+          const vM = vNode(nodes[1]);
+          const vOut = vNode(nodes[2]);
+          const rawVd = vP - vM;
+          const oldVd = prevOpampVd.get(c.id) ?? rawVd;
+          let vd = rawVd;
+          const vMin = Math.min(railNeg, railPos - 0.2);
+          const vMax = Math.max(railPos, vMin + 0.2);
+          const vMid = 0.5 * (vMax + vMin);
+          const vHalf = 0.5 * (vMax - vMin);
+          const rawU = (gain * rawVd - vMid) / vHalf;
+          if (iter > 0 && Math.abs(rawU) > 6 && oldVd * rawVd < 0) {
+            vd = 0.5 * (oldVd + rawVd);
+          }
+          prevOpampVd.set(c.id, vd);
+
+          const { vTarget, dv } = evalOpamp(vd, gain, railPos, railNeg);
+          const iIn = gIn * vd;
+          const iOut = gOut * (vOut - vTarget);
+          const vP_eff = vM + vd;
+
+          stamp3Terminal(
+            nodes,
+            [vP_eff, vM, vOut],
+            [iIn, -iIn, iOut],
+            [
+              [gIn, -gIn, 0],
+              [-gIn, gIn, 0],
+              [-gOut * dv, gOut * dv, gOut],
+            ]
+          );
+          break;
+        }
       }
     }
 
@@ -942,16 +1231,7 @@ export function stepSimulation(
 
   // Commit time step state
   state.time = nextTime;
-  const nextMelody = advanceMelodyPosition(
-    state.melodyNoteIdx,
-    state.melodyNoteElapsed,
-    state.melodyPhaseOffset,
-    dt,
-    melodyNoteDur
-  );
-  state.melodyNoteIdx = nextMelody.noteIdx;
-  state.melodyNoteElapsed = nextMelody.noteElapsed;
-  state.melodyPhaseOffset = nextMelody.phaseOffset;
+  advanceSolverMelodies(state, dt, melodyNoteDur);
   state.nodeVoltages.clear();
   for (let nodeId = 1; nodeId <= N; nodeId++) {
     state.nodeVoltages.set(nodeId, sol[nodeId - 1]);
@@ -1014,8 +1294,10 @@ export function stepSimulation(
         break;
       }
 
-      case 'switch': {
-        const closed = c.params.closed ?? true;
+      case 'switch':
+      case 'push_button': {
+        const defaultClosed = c.type === 'push_button' ? Boolean(c.params.normallyClosed) : true;
+        const closed = c.params.closed ?? defaultClosed;
         branchCurrent = voltageDrop * (closed ? 1e3 : 1e-10);
         terminalCurrents = [branchCurrent, -branchCurrent];
         power = Math.abs(voltageDrop * branchCurrent);
@@ -1182,6 +1464,43 @@ export function stepSimulation(
         terminalCurrents = [ig, ip, -(ip + ig)];
         power = Math.max(0, (tV[1] - tV[2]) * ip);
         glowIntensity = tV[1] - tV[2] > 5 ? Math.min(1, 0.35 + (ip * 150)) : 0.25;
+        break;
+      }
+
+      case 'pentode': {
+        // Terminals: G1 (0), G2 (1), P (2), K (3)
+        const mu = c.params.mu ?? 11;
+        const kp = c.params.korenKp ?? 60;
+        const kvb = c.params.korenKvb ?? 24;
+        const kg1 = c.params.korenKg1 ?? 650;
+        const kg2 = c.params.korenKg2 ?? 2700;
+        const ex = c.params.korenEx ?? 1.35;
+        const vpk = tV[2] - tV[3];
+        const vg2k = tV[1] - tV[3];
+        const vg1k = tV[0] - tV[3];
+        const { ip, ig2, ig1 } = evalPentodeCurrents(vpk, vg2k, vg1k, mu, kp, kvb, kg1, kg2, ex);
+        branchCurrent = ip;
+        voltageDrop = vpk;
+        terminalCurrents = [ig1, ig2, ip, -(ig1 + ig2 + ip)];
+        power = Math.max(0, vpk * ip + vg2k * ig2);
+        glowIntensity = vpk > 5 ? Math.min(1, 0.35 + (ip * 30)) : 0.25;
+        break;
+      }
+
+      case 'opamp': {
+        const gain = Math.max(10, c.params.openLoopGain ?? 1e5);
+        const railPos = c.params.railPos ?? 15;
+        const railNeg = c.params.railNeg ?? -15;
+        const gOut = 1 / Math.max(1, c.params.outputResistance ?? 50);
+        const gIn = 1 / Math.max(1e3, c.params.inputImpedance ?? 1e7);
+        const vd = tV[0] - tV[1];
+        const { vTarget } = evalOpamp(vd, gain, railPos, railNeg);
+        const iIn = gIn * vd;
+        const iOutSourced = gOut * (vTarget - tV[2]);
+        branchCurrent = iOutSourced;
+        voltageDrop = tV[2];
+        terminalCurrents = [iIn, -iIn, -iOutSourced];
+        power = Math.abs(tV[2] * iOutSourced);
         break;
       }
     }

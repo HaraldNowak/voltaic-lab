@@ -22,41 +22,53 @@ interface PaletteSidebarProps {
   onClose?: () => void;
 }
 
-const TOOL_BUTTONS: Array<{
+export const TOOL_BUTTONS: Array<{
   id: EditorTool;
   label: string;
+  shortLabel: string;
   shortcut: string;
   icon: React.FC<{ className?: string }>;
 }> = [
-  { id: 'pan', label: 'Pan / Zoom', shortcut: 'H', icon: Hand },
-  { id: 'select', label: 'Select / Move', shortcut: 'V', icon: MousePointer },
-  { id: 'wire', label: 'Draw Wire', shortcut: 'W', icon: PenLine },
-  { id: 'probe_v', label: 'Voltage Probe', shortcut: 'P', icon: Activity },
-  { id: 'probe_i', label: 'Current Probe', shortcut: 'I', icon: Gauge },
-  { id: 'delete', label: 'Delete Item', shortcut: 'X', icon: Trash2 },
+  { id: 'pan', label: 'Pan / Zoom', shortLabel: 'Pan', shortcut: 'H', icon: Hand },
+  { id: 'select', label: 'Select / Move', shortLabel: 'Select', shortcut: 'V', icon: MousePointer },
+  { id: 'wire', label: 'Draw Wire', shortLabel: 'Wire', shortcut: 'W', icon: PenLine },
+  { id: 'probe_v', label: 'Voltage Probe', shortLabel: 'V Probe', shortcut: 'P', icon: Activity },
+  { id: 'probe_i', label: 'Current Probe', shortLabel: 'I Probe', shortcut: 'I', icon: Gauge },
+  { id: 'delete', label: 'Delete Item', shortLabel: 'Delete', shortcut: 'X', icon: Trash2 },
 ];
 
-export const PaletteSidebar: React.FC<PaletteSidebarProps> = ({ tool, onSelectTool, onClose }) => {
+export const PaletteSidebar: React.FC<PaletteSidebarProps> = ({
+  tool,
+  onSelectTool,
+  onClose,
+}) => {
   const [query, setQuery] = useState('');
   const normQ = query.trim().toLowerCase();
 
   return (
     <aside className="w-[46vw] max-w-60 lg:w-60 h-full shrink-0 flex flex-col bg-white dark:bg-[#111622] border-r border-slate-200 dark:border-slate-800 select-none overflow-hidden">
-      {/* Tools Section */}
-      <div className="p-2 sm:p-3 border-b border-slate-200 dark:border-slate-800">
-        <div className="flex items-center justify-between mb-1.5 sm:mb-2">
+      {/* Compact mobile/tablet header (tools live in the bottom bar below lg) */}
+      <div className="lg:hidden flex items-center justify-between px-2.5 py-2 border-b border-slate-200 dark:border-slate-800">
+        <div className="text-[11px] font-semibold tracking-wider uppercase text-slate-500 dark:text-slate-400 truncate">
+          Components
+        </div>
+        {onClose && (
+          <button
+            onClick={onClose}
+            className="p-1 rounded text-slate-500 hover:text-slate-900 dark:hover:text-white shrink-0"
+            aria-label="Close Components Drawer"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        )}
+      </div>
+
+      {/* Desktop Tools Section (hidden on mobile/tablet where bottom mode bar is shown) */}
+      <div className="hidden lg:block p-3 border-b border-slate-200 dark:border-slate-800">
+        <div className="flex items-center justify-between mb-2">
           <div className="text-[11px] font-semibold tracking-wider uppercase text-slate-500 dark:text-slate-400">
             Tools
           </div>
-          {onClose && (
-            <button
-              onClick={onClose}
-              className="lg:hidden p-1 rounded text-slate-500 hover:text-slate-900 dark:hover:text-white"
-              aria-label="Close Tools Drawer"
-            >
-              <X className="w-4 h-4" />
-            </button>
-          )}
         </div>
         <div className="grid grid-cols-1 gap-1">
           {TOOL_BUTTONS.map((btn) => {
@@ -66,17 +78,17 @@ export const PaletteSidebar: React.FC<PaletteSidebarProps> = ({ tool, onSelectTo
               <button
                 key={btn.id}
                 onClick={() => onSelectTool(btn.id)}
-                className={`w-full flex items-center justify-between px-2 sm:px-2.5 py-1.5 rounded text-xs font-medium transition-colors whitespace-nowrap ${
+                className={`w-full flex items-center justify-between px-2.5 py-1.5 rounded text-xs font-medium transition-colors whitespace-nowrap ${
                   active
                     ? 'bg-cyan-500/15 text-cyan-600 dark:text-cyan-400'
                     : 'text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800/70'
                 }`}
               >
-                <span className="flex items-center gap-1.5 sm:gap-2 min-w-0">
+                <span className="flex items-center gap-2 min-w-0">
                   <Icon className="w-3.5 h-3.5 shrink-0" />
                   <span className="truncate">{btn.label}</span>
                 </span>
-                <span className="hidden sm:inline font-mono text-[10px] text-slate-400 dark:text-slate-500">
+                <span className="font-mono text-[10px] text-slate-400 dark:text-slate-500">
                   {btn.shortcut}
                 </span>
               </button>
