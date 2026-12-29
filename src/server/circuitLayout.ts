@@ -61,6 +61,53 @@ function pointOnSegment(
   return dot >= -1e-4 && dot <= lenSq + 1e-4;
 }
 
+interface KeepOutRect {
+  minX: number;
+  maxX: number;
+  minY: number;
+  maxY: number;
+}
+
+/**
+ * Axis-aligned keep-out box covering a component's rendered symbol body while
+ * leaving every terminal coordinate strictly outside so wires attach cleanly
+ * at component ends and never run through or into the side of the symbol.
+ */
+function getComponentKeepOutRect(c: CircuitComponent): KeepOutRect {
+  const cx = c.x;
+  const cy = c.y;
+  if (c.type === 'ground') {
+    return { minX: cx - 18, maxX: cx + 18, minY: cy + 4, maxY: cy + 28 };
+  }
+  const vertical = c.rotation === 90 || c.rotation === 270;
+  if (c.type === 'opamp' || c.type === 'transformer') {
+    return vertical
+      ? { minX: cx - 28, maxX: cx + 28, minY: cy - 32, maxY: cy + 32 }
+      : { minX: cx - 32, maxX: cx + 32, minY: cy - 28, maxY: cy + 28 };
+  }
+  if (TWO_PIN_TYPES.has(c.type)) {
+    return vertical
+      ? { minX: cx - 22, maxX: cx + 22, minY: cy - 32, maxY: cy + 32 }
+      : { minX: cx - 32, maxX: cx + 32, minY: cy - 22, maxY: cy + 22 };
+  }
+  // 3-/4-pin active devices (BJT, MOSFET, triode, pentode) & potentiometer
+  return { minX: cx - 32, maxX: cx + 32, minY: cy - 32, maxY: cy + 32 };
+}
+
+function segmentHitsRect(
+  x1: number,
+  y1: number,
+  x2: number,
+  y2: number,
+  r: KeepOutRect,
+): boolean {
+  const loX = Math.min(x1, x2);
+  const hiX = Math.max(x1, x2);
+  const loY = Math.min(y1, y2);
+  const hiY = Math.max(y1, y2);
+  return hiX >= r.minX && loX <= r.maxX && hiY >= r.minY && loY <= r.maxY;
+}
+
 class UnionFind {
   private parent = new Map<string, string>();
   find(k: string): string {
@@ -1235,14 +1282,9 @@ export function tryPatchCircuitInPlace(
       }
     }
 
-    // 3. Do not cut through component bodies
+    // 3. Do not cut through component bodies or enter sides
     for (const c of patchedComponents) {
-      if (c.type === 'ground') continue;
-      if (horiz) {
-        if (Math.abs(y1 - c.y) < 18 && c.x > loX + 4 && c.x < hiX - 4) return false;
-      } else {
-        if (Math.abs(x1 - c.x) < 18 && c.y > loY + 4 && c.y < hiY - 4) return false;
-      }
+      if (segmentHitsRect(x1, y1, x2, y2, getComponentKeepOutRect(c))) return false;
     }
 
     return true;
@@ -2126,24 +2168,16 @@ export function layoutCircuitNetlist(netlist: CircuitNetlist): {
     return false;
   };
 
+  const keepOutRects = placedComps.map((c) => getComponentKeepOutRect(c));
+
   const componentBodyHit = (
     x1: number,
     y1: number,
     x2: number,
     y2: number,
   ): boolean => {
-    const horiz = y1 === y2;
-    const minX = Math.min(x1, x2);
-    const maxX = Math.max(x1, x2);
-    const minY = Math.min(y1, y2);
-    const maxY = Math.max(y1, y2);
-    for (const c of placedComps) {
-      if (c.type === 'ground') continue;
-      if (horiz) {
-        if (Math.abs(y1 - c.y) < 18 && c.x > minX + 4 && c.x < maxX - 4) return true;
-      } else {
-        if (Math.abs(x1 - c.x) < 18 && c.y > minY + 4 && c.y < maxY - 4) return true;
-      }
+    for (const r of keepOutRects) {
+      if (segmentHitsRect(x1, y1, x2, y2, r)) return true;
     }
     return false;
   };
@@ -2196,15 +2230,327 @@ export function layoutCircuitNetlist(netlist: CircuitNetlist): {
     return false;
   };
 
+  const wireOwnerById = new Map<string, string>();
   const addSeg = (x1: number, y1: number, x2: number, y2: number, net: string) => {
     const sx1 = snap(x1);
     const sy1 = snap(y1);
     const sx2 = snap(x2);
     const sy2 = snap(y2);
     if (sx1 === sx2 && sy1 === sy2) return;
-    wireList.push({ id: `w${wireSeq++}`, x1: sx1, y1: sy1, x2: sx2, y2: sy2 });
+    const id = `w${wireSeq++}`;
+    wireList.push({ id, x1: sx1, y1: sy1, x2: sx2, y2: sy2 });
+    wireOwnerById.set(id, net);
     endpointOwner.set(coordKey(sx1, sy1), net);
     endpointOwner.set(coordKey(sx2, sy2), net);
+  };
+
+  // Grid bounds for A* orthogonal fallback router
+  const routeMinX = snap(Math.min(minTermX, gndAnchorX) - 120);
+  const routeMaxX = snap(Math.max(maxTermX, gndAnchorX) + 120);
+  const routeMinY = snap(powerRailY - 120);
+  const routeMaxY = snap(gndRailY + 160);
+
+  /**
+   * Orthogonal A* router on the 20px schematic grid.
+   * Strictly forbids touching component body keep-out rects, foreign terminals,
+   * foreign wire endpoints, or turning on top of a foreign wire. Straight
+   * perpendicular crossings in open space are allowed with a penalty.
+   */
+  const routePointToTargetsAStar = (
+    startX: number,
+    startY: number,
+    targets: Array<{ x: number; y: number }>,
+    net: string,
+  ): Array<[number, number, number, number]> | null => {
+    const sx = snap(startX);
+    const sy = snap(startY);
+    const targetKeys = new Set<string>();
+    const targetList: Array<{ x: number; y: number }> = [];
+    for (const t of targets) {
+      const tx = snap(t.x);
+      const ty = snap(t.y);
+      const tk = coordKey(tx, ty);
+      if (tk === coordKey(sx, sy)) return [];
+      if (!targetKeys.has(tk)) {
+        targetKeys.add(tk);
+        targetList.push({ x: tx, y: ty });
+      }
+    }
+    if (targetList.length === 0) return null;
+
+    // Precompute foreign terminals and wire occupancy maps for fast O(1) checks
+    const foreignTermKeys = new Set<string>();
+    for (const t of allTerms) {
+      if (t.net !== net) foreignTermKeys.add(coordKey(t.x, t.y));
+    }
+    const foreignHoriz = new Set<string>();
+    const foreignVert = new Set<string>();
+    const foreignEndKeys = new Set<string>();
+    const sameNetPoints = new Set<string>();
+    for (const w of wireList) {
+      const owner = wireOwnerById.get(w.id);
+      if (!owner) continue;
+      if (owner === net) {
+        if (w.y1 === w.y2) {
+          const lo = Math.min(w.x1, w.x2);
+          const hi = Math.max(w.x1, w.x2);
+          for (let x = lo; x <= hi; x += GRID_SIZE) sameNetPoints.add(coordKey(x, w.y1));
+        } else if (w.x1 === w.x2) {
+          const lo = Math.min(w.y1, w.y2);
+          const hi = Math.max(w.y1, w.y2);
+          for (let y = lo; y <= hi; y += GRID_SIZE) sameNetPoints.add(coordKey(w.x1, y));
+        }
+        continue;
+      }
+      foreignEndKeys.add(coordKey(w.x1, w.y1));
+      foreignEndKeys.add(coordKey(w.x2, w.y2));
+      if (w.y1 === w.y2) {
+        const lo = Math.min(w.x1, w.x2);
+        const hi = Math.max(w.x1, w.x2);
+        for (let x = lo; x <= hi; x += GRID_SIZE) foreignHoriz.add(coordKey(x, w.y1));
+      } else if (w.x1 === w.x2) {
+        const lo = Math.min(w.y1, w.y2);
+        const hi = Math.max(w.y1, w.y2);
+        for (let y = lo; y <= hi; y += GRID_SIZE) foreignVert.add(coordKey(w.x1, y));
+      }
+    }
+
+    const heuristic = (x: number, y: number): number => {
+      let best = Infinity;
+      for (const t of targetList) {
+        const d = Math.abs(x - t.x) + Math.abs(y - t.y);
+        if (d < best) best = d;
+      }
+      return best;
+    };
+
+    // Direction: 0=right, 1=left, 2=down, 3=up, 4=start
+    const dirs: Array<[number, number]> = [
+      [GRID_SIZE, 0],
+      [-GRID_SIZE, 0],
+      [0, GRID_SIZE],
+      [0, -GRID_SIZE],
+    ];
+
+    interface Node {
+      x: number;
+      y: number;
+      dir: number;
+      g: number;
+      f: number;
+      parent: Node | null;
+    }
+
+    // Simple binary min-heap on f
+    const heap: Node[] = [];
+    const heapPush = (n: Node) => {
+      heap.push(n);
+      let i = heap.length - 1;
+      while (i > 0) {
+        const p = (i - 1) >> 1;
+        if (heap[p].f <= heap[i].f) break;
+        const tmp = heap[p];
+        heap[p] = heap[i];
+        heap[i] = tmp;
+        i = p;
+      }
+    };
+    const heapPop = (): Node | undefined => {
+      if (heap.length === 0) return undefined;
+      const top = heap[0];
+      const last = heap.pop()!;
+      if (heap.length > 0) {
+        heap[0] = last;
+        let i = 0;
+        while (true) {
+          let s = i;
+          const l = (i << 1) + 1;
+          const r = l + 1;
+          if (l < heap.length && heap[l].f < heap[s].f) s = l;
+          if (r < heap.length && heap[r].f < heap[s].f) s = r;
+          if (s === i) break;
+          const tmp = heap[i];
+          heap[i] = heap[s];
+          heap[s] = tmp;
+          i = s;
+        }
+      }
+      return top;
+    };
+
+    const bestG = new Map<string, number>();
+    const startNode: Node = {
+      x: sx,
+      y: sy,
+      dir: 4,
+      g: 0,
+      f: heuristic(sx, sy),
+      parent: null,
+    };
+    heapPush(startNode);
+
+    let expanded = 0;
+    const MAX_EXPAND = 18_000;
+    let goalNode: Node | null = null;
+
+    while (heap.length > 0 && expanded++ < MAX_EXPAND) {
+      const cur = heapPop()!;
+      const sk = `${cur.x},${cur.y},${cur.dir}`;
+      const prevBest = bestG.get(sk);
+      if (prevBest !== undefined && prevBest <= cur.g) continue;
+      bestG.set(sk, cur.g);
+
+      const ck = coordKey(cur.x, cur.y);
+      if (targetKeys.has(ck)) {
+        goalNode = cur;
+        break;
+      }
+
+      const curIsForeignHoriz = foreignHoriz.has(ck);
+      const curIsForeignVert = foreignVert.has(ck);
+
+      for (let d = 0; d < 4; d++) {
+        // Cannot reverse immediately
+        if ((cur.dir === 0 && d === 1) || (cur.dir === 1 && d === 0)) continue;
+        if ((cur.dir === 2 && d === 3) || (cur.dir === 3 && d === 2)) continue;
+
+        const isHoriz = d === 0 || d === 1;
+        // Never turn (place an endpoint) directly on top of a foreign wire
+        if (cur.dir !== 4 && cur.dir !== d && (curIsForeignHoriz || curIsForeignVert)) {
+          continue;
+        }
+
+        const nx = cur.x + dirs[d][0];
+        const ny = cur.y + dirs[d][1];
+        if (nx < routeMinX || nx > routeMaxX || ny < routeMinY || ny > routeMaxY) continue;
+
+        const nk = coordKey(nx, ny);
+        const isTarget = targetKeys.has(nk);
+
+        // Strictly avoid component bodies (including exiting inward from own terminal)
+        if (componentBodyHit(cur.x, cur.y, nx, ny)) continue;
+
+        // Never touch a foreign terminal or foreign wire endpoint
+        if (foreignTermKeys.has(nk) || foreignEndKeys.has(nk)) continue;
+
+        // Never run collinearly along a foreign wire
+        if (isHoriz && foreignHoriz.has(nk) && foreignHoriz.has(ck)) continue;
+        if (!isHoriz && foreignVert.has(nk) && foreignVert.has(ck)) continue;
+
+        // Compute step cost (favor straight lines, reuse same-net tracks, avoid crossings)
+        let stepCost = GRID_SIZE;
+        if (cur.dir !== 4 && cur.dir !== d) stepCost += 25; // bend penalty
+        const crossesForeign = isHoriz ? foreignVert.has(nk) : foreignHoriz.has(nk);
+        if (crossesForeign && !isTarget) stepCost += 90;
+        if (sameNetPoints.has(nk)) stepCost = Math.max(4, stepCost - 12);
+
+        const ng = cur.g + stepCost;
+        const nsk = `${nx},${ny},${d}`;
+        const prevN = bestG.get(nsk);
+        if (prevN !== undefined && prevN <= ng) continue;
+
+        heapPush({
+          x: nx,
+          y: ny,
+          dir: d,
+          g: ng,
+          f: ng + heuristic(nx, ny),
+          parent: cur,
+        });
+      }
+    }
+
+    if (!goalNode) return null;
+
+    // Reconstruct merged straight orthogonal segments
+    const pts: Array<{ x: number; y: number }> = [];
+    let p: Node | null = goalNode;
+    while (p) {
+      pts.push({ x: p.x, y: p.y });
+      p = p.parent;
+    }
+    pts.reverse();
+    if (pts.length < 2) return [];
+
+    const segs: Array<[number, number, number, number]> = [];
+    let segStart = pts[0];
+    let prev = pts[1];
+    for (let i = 2; i < pts.length; i++) {
+      const curr = pts[i];
+      const sameLine =
+        (segStart.x === prev.x && prev.x === curr.x) ||
+        (segStart.y === prev.y && prev.y === curr.y);
+      if (!sameLine) {
+        segs.push([segStart.x, segStart.y, prev.x, prev.y]);
+        segStart = prev;
+      }
+      prev = curr;
+    }
+    segs.push([segStart.x, segStart.y, prev.x, prev.y]);
+    return segs;
+  };
+
+  /**
+   * Ensures every terminal assigned to `net` is electrically joined without
+   * ever passing through a component body. Uses clean bus routing when all
+   * drops are unobstructed, and falls back to collision-free A* per disconnected
+   * terminal otherwise.
+   */
+  const routeNetWithAStar = (net: string, terms: TermEntry[]) => {
+    if (terms.length < 2) return;
+    const connectedPts: Array<{ x: number; y: number }> = [{ x: terms[0].x, y: terms[0].y }];
+    const remaining: TermEntry[] = terms.slice(1);
+
+    const recordSegPts = (x1: number, y1: number, x2: number, y2: number) => {
+      if (y1 === y2) {
+        const lo = Math.min(x1, x2);
+        const hi = Math.max(x1, x2);
+        for (let x = lo; x <= hi; x += GRID_SIZE) connectedPts.push({ x, y: y1 });
+      } else if (x1 === x2) {
+        const lo = Math.min(y1, y2);
+        const hi = Math.max(y1, y2);
+        for (let y = lo; y <= hi; y += GRID_SIZE) connectedPts.push({ x: x1, y });
+      }
+    };
+
+    while (remaining.length > 0) {
+      // Pick closest remaining terminal to the already-connected net
+      let bestIdx = 0;
+      let bestDist = Infinity;
+      for (let i = 0; i < remaining.length; i++) {
+        for (const cp of connectedPts) {
+          const d = Math.abs(remaining[i].x - cp.x) + Math.abs(remaining[i].y - cp.y);
+          if (d < bestDist) {
+            bestDist = d;
+            bestIdx = i;
+          }
+        }
+      }
+      const nextTerm = remaining.splice(bestIdx, 1)[0];
+
+      // Do not pick a target point that lies on top of a foreign wire (would create a T-junction short)
+      const safeTargets = connectedPts.filter((cp) => {
+        if (cp.x === nextTerm.x && cp.y === nextTerm.y) return true;
+        return !wireList.some((w) => {
+          const owner = wireOwnerById.get(w.id);
+          return owner !== net && pointOnSegment(cp.x, cp.y, w.x1, w.y1, w.x2, w.y2);
+        });
+      });
+
+      const segs = routePointToTargetsAStar(
+        nextTerm.x,
+        nextTerm.y,
+        safeTargets.length > 0 ? safeTargets : connectedPts,
+        net,
+      );
+      if (segs && segs.length > 0) {
+        for (const [x1, y1, x2, y2] of segs) {
+          addSeg(x1, y1, x2, y2, net);
+          recordSegPts(x1, y1, x2, y2);
+        }
+      }
+      connectedPts.push({ x: nextTerm.x, y: nextTerm.y });
+    }
   };
 
   const isTrackClear = (
@@ -2212,12 +2558,11 @@ export function layoutCircuitNetlist(netlist: CircuitNetlist): {
     xMax: number,
     y: number,
     net: string,
-    allowBodyCross = false,
   ): boolean => {
     if (foreignTerminalHit(xMin, y, xMax, y, net)) return false;
     if (isForeignEndpointOnSegment(xMin, y, xMax, y, net)) return false;
     if (isCollinearOverlapWithForeign(xMin, y, xMax, y, net)) return false;
-    if (!allowBodyCross && componentBodyHit(xMin, y, xMax, y)) return false;
+    if (componentBodyHit(xMin, y, xMax, y)) return false;
     return true;
   };
 
@@ -2226,12 +2571,11 @@ export function layoutCircuitNetlist(netlist: CircuitNetlist): {
     y1: number,
     y2: number,
     net: string,
-    allowBodyCross = false,
   ): boolean => {
     if (foreignTerminalHit(x, y1, x, y2, net)) return false;
     if (isForeignEndpointOnSegment(x, y1, x, y2, net)) return false;
     if (isCollinearOverlapWithForeign(x, y1, x, y2, net)) return false;
-    if (!allowBodyCross && componentBodyHit(x, y1, x, y2)) return false;
+    if (componentBodyHit(x, y1, x, y2)) return false;
     return true;
   };
 
@@ -2263,20 +2607,24 @@ export function layoutCircuitNetlist(netlist: CircuitNetlist): {
       }
     }
 
-    // Fast path 3: preferred rail/channel Y (GND at bottom, Power at top)
+    // Fast path 3: clean preferred rail/channel Y (GND at bottom, Power at top)
     let trackY: number | null = null;
     if (
       preferredY !== undefined &&
       !usedTrackY.has(preferredY) &&
-      isTrackClear(xMin, xMax, preferredY, net)
+      isTrackClear(xMin, xMax, preferredY, net) &&
+      terms.every((t) => isVerticalDropClear(t.x, t.y, preferredY, net))
     ) {
-      const dropsOk = terms.every((t) => isVerticalDropClear(t.x, t.y, preferredY, net));
-      if (dropsOk) {
-        trackY = preferredY;
-      }
+      trackY = preferredY;
     }
 
-    if (trackY === null) {
+    // Fast path 4: clean horizontal channel where every drop avoids ALL component bodies
+    if (trackY === null && preferredY === undefined) {
+      // For signal nets (not rails), prefer direct A* routing when it avoids long detours
+      if (terms.length === 2) {
+        routeNetWithAStar(net, terms);
+        return;
+      }
       const avgY = snap(terms.reduce((acc, t) => acc + t.y, 0) / terms.length);
       const candidates: number[] = [];
       for (let d = 0; d <= 16; d++) {
@@ -2293,59 +2641,29 @@ export function layoutCircuitNetlist(netlist: CircuitNetlist): {
       for (const cy of candidates) {
         if (usedTrackY.has(cy)) continue;
         if (!isTrackClear(xMin, xMax, cy, net)) continue;
-        const dropsOk = terms.every((t) => isVerticalDropClear(t.x, t.y, cy, net));
-        if (dropsOk) {
+        if (terms.every((t) => isVerticalDropClear(t.x, t.y, cy, net))) {
           trackY = cy;
           break;
         }
       }
     }
 
-    if (trackY === null) {
-      let fallbackY = gndRailY + GRID_SIZE;
-      while (usedTrackY.has(fallbackY)) fallbackY += GRID_SIZE;
-      trackY = fallbackY;
-    }
-
-    usedTrackY.add(trackY);
-
-    let trunkMin = xMin;
-    let trunkMax = xMax;
-
-    for (const t of terms) {
-      if (t.y === trackY) continue;
-      if (isVerticalDropClear(t.x, t.y, trackY, net)) {
-        addSeg(t.x, t.y, t.x, trackY, net);
-      } else {
-        let detourX = t.x + GRID_SIZE;
-        for (let step = 1; step <= 8; step++) {
-          const right = t.x + step * GRID_SIZE;
-          if (
-            isTrackClear(Math.min(t.x, right), Math.max(t.x, right), t.y, net) &&
-            isVerticalDropClear(right, t.y, trackY, net)
-          ) {
-            detourX = right;
-            break;
-          }
-          const left = t.x - step * GRID_SIZE;
-          if (
-            isTrackClear(Math.min(t.x, left), Math.max(t.x, left), t.y, net) &&
-            isVerticalDropClear(left, t.y, trackY, net)
-          ) {
-            detourX = left;
-            break;
-          }
+    // If a clean bus track was found, draw trunk + clean drops (zero body crossings!)
+    if (trackY !== null) {
+      usedTrackY.add(trackY);
+      for (const t of terms) {
+        if (t.y !== trackY) {
+          addSeg(t.x, t.y, t.x, trackY, net);
         }
-        addSeg(t.x, t.y, detourX, t.y, net);
-        addSeg(detourX, t.y, detourX, trackY, net);
-        if (detourX < trunkMin) trunkMin = detourX;
-        if (detourX > trunkMax) trunkMax = detourX;
       }
+      if (xMin < xMax) {
+        addSeg(xMin, trackY, xMax, trackY, net);
+      }
+      return;
     }
 
-    if (trunkMin < trunkMax) {
-      addSeg(trunkMin, trackY, trunkMax, trackY, net);
-    }
+    // Otherwise, use collision-free orthogonal A* routing (never blind detours through bodies!)
+    routeNetWithAStar(net, terms);
   };
 
   // Route GND rail first (includes the ground symbol)

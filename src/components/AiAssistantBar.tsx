@@ -39,6 +39,8 @@ interface AiAssistantBarProps {
     wires: CircuitWire[];
     probes: CircuitProbe[];
   }) => void;
+  isAdmin?: boolean;
+  adminAiLabel?: string;
 }
 
 const ALLOWED_IMAGE_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp']);
@@ -201,6 +203,8 @@ export const AiAssistantBar: React.FC<AiAssistantBarProps> = ({
   onSwitchToBlank,
   currentCircuit,
   onApplyCircuit,
+  isAdmin = false,
+  adminAiLabel,
 }) => {
   const inputRef = useRef<HTMLInputElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -365,10 +369,10 @@ export const AiAssistantBar: React.FC<AiAssistantBarProps> = ({
 
   const hasCircuit = currentCircuit.components.length > 0;
   const canExplainEmpty = mode === 'explain' && hasCircuit;
-  const isExhausted = quota !== null && quota.remaining <= 0;
+  const isExhausted = !isAdmin && quota !== null && quota.remaining <= 0;
   const isDisabled =
     isLoading ||
-    cooldownSec > 0 ||
+    (!isAdmin && cooldownSec > 0) ||
     isExhausted ||
     (prompt.trim().length === 0 && attachedImage === null && !canExplainEmpty);
 
@@ -397,7 +401,7 @@ export const AiAssistantBar: React.FC<AiAssistantBarProps> = ({
     if (
       (!trimmed && !attachedImage && !canExplainEmpty) ||
       isLoading ||
-      cooldownSec > 0 ||
+      (!isAdmin && cooldownSec > 0) ||
       isExhausted
     ) {
       return;
@@ -422,13 +426,25 @@ export const AiAssistantBar: React.FC<AiAssistantBarProps> = ({
             }))
           : undefined;
 
+      const headers: Record<string, string> = {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'VoltaicLab',
+      };
+      if (isAdmin) {
+        try {
+          const { auth } = await import('../lib/firebase');
+          await auth.authStateReady();
+          const token = await auth.currentUser?.getIdToken();
+          if (token) headers['Authorization'] = `Bearer ${token}`;
+        } catch {
+          // Proceed without admin header if token lookup fails
+        }
+      }
+
       const res = await fetch('/api/design-circuit', {
         method: 'POST',
         credentials: 'include',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Requested-With': 'VoltaicLab',
-        },
+        headers,
         body: JSON.stringify({
           prompt: submittedPrompt,
           mode: submittedMode,
@@ -649,17 +665,26 @@ export const AiAssistantBar: React.FC<AiAssistantBarProps> = ({
         />
 
         <div className="flex items-center gap-2 shrink-0 ml-auto sm:ml-0">
-          {quota && (
+          {isAdmin ? (
             <span
-              className={`font-mono text-[11px] whitespace-nowrap ${
-                quota.remaining <= 2
-                  ? 'text-amber-600 dark:text-amber-400 font-semibold'
-                  : 'text-slate-500 dark:text-slate-400'
-              }`}
-              title={`Session: ${quota.sessionRemaining}/${quota.sessionLimit} left today · Network: ${quota.ipRemaining}/${quota.ipLimit} left today (UTC)`}
+              className="font-mono text-[10px] whitespace-nowrap px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/30"
+              title="Signed in as Admin — quota & cooldown bypassed"
             >
-              {quota.remaining}/{quota.sessionLimit} left
+              {adminAiLabel || 'Admin'}
             </span>
+          ) : (
+            quota && (
+              <span
+                className={`font-mono text-[11px] whitespace-nowrap ${
+                  quota.remaining <= 2
+                    ? 'text-amber-600 dark:text-amber-400 font-semibold'
+                    : 'text-slate-500 dark:text-slate-400'
+                }`}
+                title={`Session: ${quota.sessionRemaining}/${quota.sessionLimit} left today · Network: ${quota.ipRemaining}/${quota.ipLimit} left today (UTC)`}
+              >
+                {quota.remaining}/{quota.sessionLimit} left
+              </span>
+            )
           )}
 
           <button
@@ -672,7 +697,7 @@ export const AiAssistantBar: React.FC<AiAssistantBarProps> = ({
                 <Loader2 className="w-3.5 h-3.5 animate-spin" />
                 <span>{mode === 'explain' ? 'Thinking...' : 'Designing...'}</span>
               </>
-            ) : cooldownSec > 0 ? (
+            ) : !isAdmin && cooldownSec > 0 ? (
               <span className="font-mono">Wait {cooldownSec}s</span>
             ) : isExhausted ? (
               <span>Limit reached</span>

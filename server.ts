@@ -1,6 +1,7 @@
 import 'dotenv/config';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import express, { type Request, type Response } from 'express';
@@ -13,8 +14,26 @@ import {
   SESSION_DAILY_LIMIT,
   type DailyQuotaSnapshot,
 } from './src/db/rateLimits.ts';
+import {
+  ADMIN_AI_MODELS,
+  createSavedSchematic,
+  deleteSavedSchematic,
+  getAdminAiConfig,
+  getPublicSchematicById,
+  getSavedSchematicById,
+  listPublicSchematics,
+  listSavedSchematics,
+  saveAdminAiConfig,
+  updateSavedSchematic,
+  validateAdminAiConfig,
+} from './src/db/admin.ts';
 import { getOrCreateUser } from './src/db/users.ts';
-import { requireAuth, type AuthRequest } from './src/middleware/auth.ts';
+import {
+  requireAdmin,
+  requireAuth,
+  verifyOptionalAdmin,
+  type AuthRequest,
+} from './src/middleware/auth.ts';
 import {
   extractCircuitNetlist,
   layoutCircuitNetlist,
@@ -119,10 +138,12 @@ function parseUploadedImage(
 
 const PRIMARY_MODEL = 'gemini-3.5-flash-lite';
 const FALLBACK_MODEL = 'gemma-4-31b-it';
-const PRIMARY_TIMEOUT_MS = 25_000;
-const FALLBACK_TIMEOUT_MS = 25_000;
-const PRIMARY_COOLDOWN_MS = 5 * 60_000;
+const PRIMARY_TIMEOUT_MS = 35_000;
+const FALLBACK_TIMEOUT_MS = 30_000;
+const PRIMARY_COOLDOWN_MS = 30_000;
+const FALLBACK_COOLDOWN_MS = 2 * 60_000;
 let primaryUnavailableUntil = 0;
+let fallbackUnavailableUntil = 0;
 
 const EXPLAIN_SYSTEM_INSTRUCTION = `You are a knowledgeable electronics and vacuum-tube circuit tutor inside Voltaic Lab.
 Your job is to explain circuits, answer electronics questions, and analyze attached schematics clearly and thoroughly.
@@ -139,7 +160,7 @@ const ai = new GoogleGenAI({
   apiKey: process.env['GEMINI_API_KEY'],
   httpOptions: {
     headers: { 'User-Agent': 'aistudio-build' },
-    timeout: 30_000,
+    timeout: 60_000,
     retryOptions: { attempts: 1 },
   },
 });
@@ -151,6 +172,31 @@ function isAuthOrKeyError(error: unknown): boolean {
       ? Number((error as { status?: unknown }).status)
       : 0;
   return errStatus === 401 || errStatus === 403 || /PERMISSION_DENIED|API_KEY_INVALID|403|401/i.test(errMsg);
+}
+
+function isUpstreamUnavailableError(error: unknown): boolean {
+  const errMsg = error instanceof Error ? error.message : String(error);
+  const errStatus =
+    error && typeof error === 'object' && 'status' in error
+      ? Number((error as { status?: unknown }).status)
+      : 0;
+  return (
+    errStatus === 429 ||
+    errStatus === 503 ||
+    errStatus === 504 ||
+    /timed out|TimeoutError|APIConnectionTimeoutError|aborted|UNAVAILABLE|RESOURCE_EXHAUSTED|high demand|overloaded|503|429/i.test(
+      errMsg,
+    )
+  );
+}
+
+function isRateLimitError(error: unknown): boolean {
+  const errMsg = error instanceof Error ? error.message : String(error);
+  const errStatus =
+    error && typeof error === 'object' && 'status' in error
+      ? Number((error as { status?: unknown }).status)
+      : 0;
+  return errStatus === 429 || /RESOURCE_EXHAUSTED|quota|rate limit|429/i.test(errMsg);
 }
 
 async function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
@@ -452,6 +498,204 @@ async function startServer() {
     }
   });
 
+  // --- Admin Mode endpoints (Google Sign-In + ADMIN_UID / ADMIN_EMAIL allowlist) ---
+  const validateSchematicBody = (
+    body: unknown,
+  ):
+    | { ok: true; name: string; description: string; documentJson: string }
+    | { ok: false; error: string } => {
+    if (!body || typeof body !== 'object') {
+      return { ok: false, error: 'Invalid schematic payload.' };
+    }
+    const obj = body as Record<string, unknown>;
+    const name = typeof obj['name'] === 'string' ? obj['name'].trim().slice(0, 80) : '';
+    if (!name) {
+      return { ok: false, error: 'Please provide a schematic name.' };
+    }
+    const description =
+      typeof obj['description'] === 'string' ? obj['description'].trim().slice(0, 240) : '';
+    const components = obj['components'];
+    const wires = obj['wires'];
+    const probes = obj['probes'] ?? [];
+    if (!Array.isArray(components) || !Array.isArray(wires) || !Array.isArray(probes)) {
+      return { ok: false, error: 'Schematic must include components, wires, and probes arrays.' };
+    }
+    if (components.length > 500 || wires.length > 2000 || probes.length > 32) {
+      return { ok: false, error: 'Schematic exceeds maximum supported element count.' };
+    }
+    const documentJson = JSON.stringify({ components, wires, probes });
+    if (documentJson.length > 512 * 1024) {
+      return { ok: false, error: 'Schematic JSON is too large to save (max 512 KB).' };
+    }
+    return { ok: true, name, description, documentJson };
+  };
+
+  const parseSchematicId = (raw: string | string[] | undefined): number | null => {
+    const val = Array.isArray(raw) ? raw[0] : raw;
+    if (!val || !/^\d+$/.test(val)) return null;
+    const id = Number(val);
+    return Number.isSafeInteger(id) && id > 0 ? id : null;
+  };
+
+  // Public read-only endpoints for listing and loading database schematics in the main dropdown
+  app.get('/api/schematics', async (_req: Request, res: Response) => {
+    try {
+      const schematics = await listPublicSchematics();
+      res.json({ schematics });
+    } catch (error: unknown) {
+      console.error('Failed to list public schematics:', error);
+      res.status(503).json({ schematics: [], error: 'Database unavailable.' });
+    }
+  });
+
+  app.get('/api/schematics/:id', async (req: Request, res: Response) => {
+    const id = parseSchematicId(req.params.id);
+    if (!id) {
+      res.status(400).json({ error: 'Invalid schematic ID.' });
+      return;
+    }
+    try {
+      const schematic = await getPublicSchematicById(id);
+      if (!schematic) {
+        res.status(404).json({ error: 'Saved schematic not found.' });
+        return;
+      }
+      res.json({ schematic });
+    } catch (error: unknown) {
+      console.error('Failed to load public schematic:', error);
+      res.status(503).json({ error: 'Database unavailable.' });
+    }
+  });
+
+  app.get('/api/admin/status', requireAdmin, async (req: AuthRequest, res: Response) => {
+    try {
+      const aiConfig = await getAdminAiConfig();
+      res.json({
+        ok: true,
+        email: req.user!.email ?? '',
+        uid: req.user!.uid,
+        aiConfig,
+        models: ADMIN_AI_MODELS,
+      });
+    } catch (error: unknown) {
+      console.error('Failed to load admin status:', error);
+      res.status(500).json({ error: 'Unable to load admin settings.' });
+    }
+  });
+
+  app.put('/api/admin/ai-config', requireAdmin, async (req: AuthRequest, res: Response) => {
+    const check = validateAdminAiConfig(req.body?.model, req.body?.thinkingLevel);
+    if (!check.ok) {
+      res.status(400).json({ error: check.error });
+      return;
+    }
+    try {
+      const saved = await saveAdminAiConfig(check.config);
+      res.json({ aiConfig: saved });
+    } catch (error: unknown) {
+      console.error('Failed to save admin AI config:', error);
+      res.status(500).json({ error: 'Failed to save AI configuration.' });
+    }
+  });
+
+  app.get('/api/admin/schematics', requireAdmin, async (req: AuthRequest, res: Response) => {
+    try {
+      const schematics = await listSavedSchematics(req.user!.uid);
+      res.json({ schematics });
+    } catch (error: unknown) {
+      console.error('Failed to list saved schematics:', error);
+      res.status(500).json({ error: 'Failed to load saved schematics.' });
+    }
+  });
+
+  app.get('/api/admin/schematics/:id', requireAdmin, async (req: AuthRequest, res: Response) => {
+    const id = parseSchematicId(req.params.id);
+    if (!id) {
+      res.status(400).json({ error: 'Invalid schematic ID.' });
+      return;
+    }
+    try {
+      const schematic = await getSavedSchematicById(req.user!.uid, id);
+      if (!schematic) {
+        res.status(404).json({ error: 'Saved schematic not found.' });
+        return;
+      }
+      res.json({ schematic });
+    } catch (error: unknown) {
+      console.error('Failed to load saved schematic:', error);
+      res.status(500).json({ error: 'Failed to load schematic.' });
+    }
+  });
+
+  app.post('/api/admin/schematics', requireAdmin, async (req: AuthRequest, res: Response) => {
+    const check = validateSchematicBody(req.body);
+    if (!check.ok) {
+      res.status(400).json({ error: check.error });
+      return;
+    }
+    try {
+      const schematic = await createSavedSchematic(
+        req.user!.uid,
+        check.name,
+        check.description,
+        check.documentJson,
+      );
+      res.status(201).json({ schematic });
+    } catch (error: unknown) {
+      console.error('Failed to save schematic:', error);
+      res.status(500).json({ error: 'Failed to save schematic to database.' });
+    }
+  });
+
+  app.put('/api/admin/schematics/:id', requireAdmin, async (req: AuthRequest, res: Response) => {
+    const id = parseSchematicId(req.params.id);
+    if (!id) {
+      res.status(400).json({ error: 'Invalid schematic ID.' });
+      return;
+    }
+    const check = validateSchematicBody(req.body);
+    if (!check.ok) {
+      res.status(400).json({ error: check.error });
+      return;
+    }
+    try {
+      const schematic = await updateSavedSchematic(
+        req.user!.uid,
+        id,
+        check.name,
+        check.description,
+        check.documentJson,
+      );
+      if (!schematic) {
+        res.status(404).json({ error: 'Saved schematic not found.' });
+        return;
+      }
+      res.json({ schematic });
+    } catch (error: unknown) {
+      console.error('Failed to update schematic:', error);
+      res.status(500).json({ error: 'Failed to update schematic.' });
+    }
+  });
+
+  app.delete('/api/admin/schematics/:id', requireAdmin, async (req: AuthRequest, res: Response) => {
+    const id = parseSchematicId(req.params.id);
+    if (!id) {
+      res.status(400).json({ error: 'Invalid schematic ID.' });
+      return;
+    }
+    try {
+      const deleted = await deleteSavedSchematic(req.user!.uid, id);
+      if (!deleted) {
+        res.status(404).json({ error: 'Saved schematic not found.' });
+        return;
+      }
+      res.json({ ok: true, id });
+    } catch (error: unknown) {
+      console.error('Failed to delete schematic:', error);
+      res.status(500).json({ error: 'Failed to delete schematic.' });
+    }
+  });
+
   // Return current anonymous session's daily quota and cooldown seconds
   app.get('/api/assistant-quota', async (req: Request, res: Response) => {
     try {
@@ -534,62 +778,69 @@ async function startServer() {
       return;
     }
 
-    // 1. Check in-memory cooldown (1 req / 15s per session/IP) & global limit (9 req / min)
-    const shortCheck = checkShortTermLimits(sessionId, ipHash, nowMs);
-    if (!shortCheck.allowed) {
-      let quotaSnapshot: DailyQuotaSnapshot | null = null;
-      try {
-        quotaSnapshot = await getDailyQuota(sessionId, ipHash, new Date(nowMs));
-      } catch {
-        // Return cooldown error even if DB quota read fails
-      }
-      const message =
-        shortCheck.reason === 'global'
-          ? `Assistant is busy (global limit reached). Please wait ${shortCheck.cooldownSeconds}s and try again.`
-          : `Please wait ${shortCheck.cooldownSeconds}s before sending another prompt.`;
-      res.set('Retry-After', String(shortCheck.cooldownSeconds));
-      res.status(429).json({
-        error: message,
-        ...(quotaSnapshot
-          ? formatQuotaPayload(quotaSnapshot, shortCheck.cooldownSeconds)
-          : {
-              remaining: 0,
-              sessionRemaining: 0,
-              ipRemaining: 0,
-              sessionLimit: SESSION_DAILY_LIMIT,
-              ipLimit: IP_DAILY_LIMIT,
-              cooldownSeconds: shortCheck.cooldownSeconds,
-            }),
-      });
-      return;
-    }
+    const adminUser = await verifyOptionalAdmin(req);
+    const isAdminRequest = adminUser !== null;
 
-    // 2. Atomically check & reserve persistent daily quota in Cloud SQL PostgreSQL
-    let reservedQuota: DailyQuotaSnapshot;
-    try {
-      const consumeResult = await consumeDailyQuota(sessionId, ipHash, new Date(nowMs));
-      if (!consumeResult.allowed) {
+    // 1. Rate limits & persistent daily quota (bypassed only for verified admin)
+    let reservedQuota: DailyQuotaSnapshot | null = null;
+    if (!isAdminRequest) {
+      const shortCheck = checkShortTermLimits(sessionId, ipHash, nowMs);
+      if (!shortCheck.allowed) {
+        let quotaSnapshot: DailyQuotaSnapshot | null = null;
+        try {
+          quotaSnapshot = await getDailyQuota(sessionId, ipHash, new Date(nowMs));
+        } catch {
+          // Return cooldown error even if DB quota read fails
+        }
         const message =
-          consumeResult.reason === 'session'
-            ? `Daily session limit reached (${SESSION_DAILY_LIMIT} prompts/day UTC). Try again tomorrow.`
-            : `Daily network limit reached (${IP_DAILY_LIMIT} prompts/day UTC). Try again tomorrow.`;
+          shortCheck.reason === 'global'
+            ? `Assistant is busy (global limit reached). Please wait ${shortCheck.cooldownSeconds}s and try again.`
+            : `Please wait ${shortCheck.cooldownSeconds}s before sending another prompt.`;
+        res.set('Retry-After', String(shortCheck.cooldownSeconds));
         res.status(429).json({
           error: message,
-          ...formatQuotaPayload(consumeResult.quota, 0),
+          ...(quotaSnapshot
+            ? formatQuotaPayload(quotaSnapshot, shortCheck.cooldownSeconds)
+            : {
+                remaining: 0,
+                sessionRemaining: 0,
+                ipRemaining: 0,
+                sessionLimit: SESSION_DAILY_LIMIT,
+                ipLimit: IP_DAILY_LIMIT,
+                cooldownSeconds: shortCheck.cooldownSeconds,
+              }),
         });
         return;
       }
-      reservedQuota = consumeResult.quota;
-    } catch (error: unknown) {
-      console.error('Rate limit storage error:', error);
-      res.status(500).json({ error: 'Unable to verify daily usage quota. Please try again.' });
-      return;
+
+      try {
+        const consumeResult = await consumeDailyQuota(sessionId, ipHash, new Date(nowMs));
+        if (!consumeResult.allowed) {
+          const message =
+            consumeResult.reason === 'session'
+              ? `Daily session limit reached (${SESSION_DAILY_LIMIT} prompts/day UTC). Try again tomorrow.`
+              : `Daily network limit reached (${IP_DAILY_LIMIT} prompts/day UTC). Try again tomorrow.`;
+          res.status(429).json({
+            error: message,
+            ...formatQuotaPayload(consumeResult.quota, 0),
+          });
+          return;
+        }
+        reservedQuota = consumeResult.quota;
+      } catch (error: unknown) {
+        console.error('Rate limit storage error:', error);
+        res.status(500).json({ error: 'Unable to verify daily usage quota. Please try again.' });
+        return;
+      }
+
+      // Record in-memory cooldown and global hit
+      recordShortTermHit(sessionId, ipHash, nowMs);
     }
 
-    // Record in-memory cooldown and global hit
-    recordShortTermHit(sessionId, ipHash, nowMs);
-
-    // 3. Build prompt and call Gemini 3.5 Flash Lite (with Gemma 4 31B fallback)
+    // 3. Build prompt and call primary model (admin can override model/thinking level; anonymous stays on defaults)
+    const adminAiConfig = isAdminRequest ? await getAdminAiConfig() : null;
+    const effectivePrimaryModel = adminAiConfig ? adminAiConfig.model : PRIMARY_MODEL;
+    const effectiveThinkingLevel = adminAiConfig ? adminAiConfig.thinkingLevel : 'minimal';
     const existingNetlist =
       existingCircuit && existingCircuit.components.length > 0
         ? extractCircuitNetlist(
@@ -642,13 +893,36 @@ async function startServer() {
         ]
       : userInput;
 
-    const skipPrimary = Date.now() < primaryUnavailableUntil;
-    const modelCandidates = skipPrimary
-      ? [{ model: FALLBACK_MODEL, timeoutMs: FALLBACK_TIMEOUT_MS }]
-      : [
-          { model: PRIMARY_MODEL, timeoutMs: PRIMARY_TIMEOUT_MS },
-          { model: FALLBACK_MODEL, timeoutMs: FALLBACK_TIMEOUT_MS },
-        ];
+    const candidateCheckNow = Date.now();
+    const isCustomAdminModel =
+      isAdminRequest &&
+      adminAiConfig !== null &&
+      (adminAiConfig.model !== PRIMARY_MODEL || adminAiConfig.thinkingLevel !== 'minimal');
+    const primaryCandidate = {
+      model: effectivePrimaryModel,
+      timeoutMs: isCustomAdminModel ? 45_000 : PRIMARY_TIMEOUT_MS,
+      generationConfig: effectiveThinkingLevel
+        ? { thinking_level: effectiveThinkingLevel }
+        : undefined,
+    };
+    const fallbackCandidate = {
+      model: FALLBACK_MODEL,
+      timeoutMs: FALLBACK_TIMEOUT_MS,
+      generationConfig: undefined,
+    };
+    const useFallbackList = effectivePrimaryModel !== FALLBACK_MODEL;
+    const fallbackOnCooldown = !isCustomAdminModel && candidateCheckNow < fallbackUnavailableUntil;
+    const skipPrimaryFirst =
+      !isCustomAdminModel && candidateCheckNow < primaryUnavailableUntil && !fallbackOnCooldown;
+    const modelCandidates = isCustomAdminModel
+      ? useFallbackList
+        ? [primaryCandidate, fallbackCandidate]
+        : [primaryCandidate]
+      : skipPrimaryFirst
+      ? [fallbackCandidate, primaryCandidate]
+      : fallbackOnCooldown
+      ? [primaryCandidate]
+      : [primaryCandidate, fallbackCandidate];
 
     let modelUsed = modelCandidates[0].model;
     let lastError: unknown = null;
@@ -664,6 +938,9 @@ async function startServer() {
                 model: candidate.model,
                 input: modelInput,
                 system_instruction: EXPLAIN_SYSTEM_INSTRUCTION,
+                ...(candidate.generationConfig
+                  ? { generation_config: candidate.generationConfig }
+                  : {}),
                 store: false,
               }),
               candidate.timeoutMs,
@@ -677,18 +954,26 @@ async function startServer() {
             explanationText = rawText;
             if (candidate.model === PRIMARY_MODEL) {
               primaryUnavailableUntil = 0;
+            } else if (candidate.model === FALLBACK_MODEL) {
+              fallbackUnavailableUntil = 0;
             }
             break;
           } catch (err: unknown) {
             lastError = err;
+            if (candidate.model === PRIMARY_MODEL && isUpstreamUnavailableError(err)) {
+              primaryUnavailableUntil = Date.now() + PRIMARY_COOLDOWN_MS;
+            } else if (
+              candidate.model === FALLBACK_MODEL &&
+              (isRateLimitError(err) || isUpstreamUnavailableError(err))
+            ) {
+              fallbackUnavailableUntil = Date.now() + FALLBACK_COOLDOWN_MS;
+              primaryUnavailableUntil = 0;
+            }
             if (isAuthOrKeyError(err) || i === modelCandidates.length - 1) {
               throw err;
             }
-            if (candidate.model === PRIMARY_MODEL) {
-              primaryUnavailableUntil = Date.now() + PRIMARY_COOLDOWN_MS;
-            }
             console.log(
-              `[AI fallback] ${candidate.model} unavailable (${err instanceof Error ? err.message : String(err)}); using ${modelCandidates[i + 1].model} for the next 5 minutes.`,
+              `[AI fallback] ${candidate.model} unavailable (${err instanceof Error ? err.message : String(err)}); retrying with ${modelCandidates[i + 1].model}.`,
             );
           }
         }
@@ -697,9 +982,9 @@ async function startServer() {
           throw lastError ?? new Error('No model returned an explanation.');
         }
 
-        const usedFallback = modelUsed !== PRIMARY_MODEL;
+        const usedFallback = modelUsed !== effectivePrimaryModel;
         const explanation = usedFallback
-          ? `${explanationText}\n\n(Generated with ${modelUsed} while ${PRIMARY_MODEL} was temporarily unavailable.)`
+          ? `${explanationText}\n\n(Generated with ${modelUsed} while ${effectivePrimaryModel} was temporarily unavailable.)`
           : explanationText;
 
         res.json({
@@ -712,7 +997,9 @@ async function startServer() {
           summary: explanation,
           explanation,
           modelUsed,
-          ...formatQuotaPayload(reservedQuota, Math.ceil(COOLDOWN_MS / 1000)),
+          ...(reservedQuota
+            ? formatQuotaPayload(reservedQuota, Math.ceil(COOLDOWN_MS / 1000))
+            : { adminBypass: true }),
         });
         return;
       }
@@ -727,6 +1014,9 @@ async function startServer() {
               model: candidate.model,
               input: modelInput,
               system_instruction: CIRCUIT_SYSTEM_INSTRUCTION,
+              ...(candidate.generationConfig
+                ? { generation_config: candidate.generationConfig }
+                : {}),
               store: false,
               response_format: {
                 type: 'text',
@@ -751,18 +1041,26 @@ async function startServer() {
           netlist = sanitizeNetlistPayload(parsedJson);
           if (candidate.model === PRIMARY_MODEL) {
             primaryUnavailableUntil = 0;
+          } else if (candidate.model === FALLBACK_MODEL) {
+            fallbackUnavailableUntil = 0;
           }
           break;
         } catch (err: unknown) {
           lastError = err;
+          if (candidate.model === PRIMARY_MODEL && isUpstreamUnavailableError(err)) {
+            primaryUnavailableUntil = Date.now() + PRIMARY_COOLDOWN_MS;
+          } else if (
+            candidate.model === FALLBACK_MODEL &&
+            (isRateLimitError(err) || isUpstreamUnavailableError(err))
+          ) {
+            fallbackUnavailableUntil = Date.now() + FALLBACK_COOLDOWN_MS;
+            primaryUnavailableUntil = 0;
+          }
           if (isAuthOrKeyError(err) || i === modelCandidates.length - 1) {
             throw err;
           }
-          if (candidate.model === PRIMARY_MODEL) {
-            primaryUnavailableUntil = Date.now() + PRIMARY_COOLDOWN_MS;
-          }
           console.log(
-            `[AI fallback] ${candidate.model} unavailable (${err instanceof Error ? err.message : String(err)}); using ${modelCandidates[i + 1].model} for the next 5 minutes.`,
+            `[AI fallback] ${candidate.model} unavailable (${err instanceof Error ? err.message : String(err)}); retrying with ${modelCandidates[i + 1].model}.`,
           );
         }
       }
@@ -771,9 +1069,9 @@ async function startServer() {
         throw lastError ?? new Error('No model returned a valid circuit.');
       }
 
-      const usedFallback = modelUsed !== PRIMARY_MODEL;
+      const usedFallback = modelUsed !== effectivePrimaryModel;
       const summary = usedFallback
-        ? `${netlist.summary} (Generated with ${modelUsed} while ${PRIMARY_MODEL} was temporarily unavailable.)`
+        ? `${netlist.summary} (Generated with ${modelUsed} while ${effectivePrimaryModel} was temporarily unavailable.)`
         : netlist.summary;
 
       const wantsRelayout =
@@ -797,22 +1095,27 @@ async function startServer() {
         components: schematic.components,
         wires: schematic.wires,
         probes: schematic.probes,
-        ...formatQuotaPayload(reservedQuota, Math.ceil(COOLDOWN_MS / 1000)),
+        ...(reservedQuota
+          ? formatQuotaPayload(reservedQuota, Math.ceil(COOLDOWN_MS / 1000))
+          : { adminBypass: true }),
       });
     } catch (error: unknown) {
       console.error('Gemini circuit design failed:', error);
-      await refundDailyQuota(sessionId, ipHash, reservedQuota.utcDate);
-      const refundedQuota = {
-        ...reservedQuota,
-        sessionUsed: Math.max(0, reservedQuota.sessionUsed - 1),
-        ipUsed: Math.max(0, reservedQuota.ipUsed - 1),
-        sessionRemaining: Math.min(SESSION_DAILY_LIMIT, reservedQuota.sessionRemaining + 1),
-        ipRemaining: Math.min(IP_DAILY_LIMIT, reservedQuota.ipRemaining + 1),
-        remaining: Math.min(
-          Math.min(SESSION_DAILY_LIMIT, reservedQuota.sessionRemaining + 1),
-          Math.min(IP_DAILY_LIMIT, reservedQuota.ipRemaining + 1),
-        ),
-      };
+      let refundedQuota: DailyQuotaSnapshot | null = null;
+      if (reservedQuota) {
+        await refundDailyQuota(sessionId, ipHash, reservedQuota.utcDate);
+        refundedQuota = {
+          ...reservedQuota,
+          sessionUsed: Math.max(0, reservedQuota.sessionUsed - 1),
+          ipUsed: Math.max(0, reservedQuota.ipUsed - 1),
+          sessionRemaining: Math.min(SESSION_DAILY_LIMIT, reservedQuota.sessionRemaining + 1),
+          ipRemaining: Math.min(IP_DAILY_LIMIT, reservedQuota.ipRemaining + 1),
+          remaining: Math.min(
+            Math.min(SESSION_DAILY_LIMIT, reservedQuota.sessionRemaining + 1),
+            Math.min(IP_DAILY_LIMIT, reservedQuota.ipRemaining + 1),
+          ),
+        };
+      }
 
       const errMsg = error instanceof Error ? error.message : String(error);
       const errStatus =
@@ -831,16 +1134,18 @@ async function startServer() {
         : isUpstreamRate
         ? 'Upstream AI quota temporarily reached. Please try again shortly.'
         : isTimeout
-        ? `Both ${PRIMARY_MODEL} and fallback ${FALLBACK_MODEL} timed out. Please try again shortly.`
+        ? `${effectivePrimaryModel} timed out${useFallbackList ? ` (and fallback ${FALLBACK_MODEL})` : ''}. Please try again shortly.`
         : isUnavailable
-        ? `Both ${PRIMARY_MODEL} and fallback ${FALLBACK_MODEL} are currently experiencing high demand (503). Please try again shortly.`
+        ? `${effectivePrimaryModel}${useFallbackList ? ` and fallback ${FALLBACK_MODEL}` : ''} ${useFallbackList ? 'are' : 'is'} currently experiencing high demand (503). Please try again shortly.`
         : mode === 'explain'
         ? 'Could not generate an explanation for that request. Please try rephrasing.'
         : 'Could not generate a valid circuit for that request. Please try rephrasing.';
 
       res.status(statusCode).json({
         error: userMessage,
-        ...formatQuotaPayload(refundedQuota, Math.ceil(COOLDOWN_MS / 1000)),
+        ...(refundedQuota
+          ? formatQuotaPayload(refundedQuota, Math.ceil(COOLDOWN_MS / 1000))
+          : { adminBypass: true }),
       });
     }
   });
@@ -890,8 +1195,30 @@ async function startServer() {
     });
   }
 
+  const readyMs = Math.round(performance.now());
   app.listen(PORT, HOST, () => {
-    console.log(`Voltaic Lab server listening on http://${HOST}:${PORT}`);
+    console.log(`\n  Voltaic Lab ready in ${readyMs} ms\n`);
+    const isWildcard = HOST === '0.0.0.0' || HOST === '::';
+    const localHost = isWildcard ? 'localhost' : HOST;
+    console.log(`  ➜  Local:   http://${localHost}:${PORT}/`);
+    if (isWildcard) {
+      const nets = os.networkInterfaces();
+      const entries: Array<{ url: string; name: string }> = [];
+      for (const [name, addrs] of Object.entries(nets)) {
+        if (!addrs) continue;
+        for (const addr of addrs) {
+          const isIPv4 = addr.family === 'IPv4';
+          if (isIPv4 && !addr.internal) {
+            entries.push({ url: `http://${addr.address}:${PORT}/`, name });
+          }
+        }
+      }
+      const maxUrlLen = entries.reduce((m, e) => Math.max(m, e.url.length), 0);
+      for (const entry of entries) {
+        console.log(`  ➜  Network: ${entry.url.padEnd(maxUrlLen)}  ${entry.name}`);
+      }
+    }
+    console.log('');
   });
 }
 

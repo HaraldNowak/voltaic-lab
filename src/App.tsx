@@ -43,8 +43,15 @@ import { InspectorPanel } from './components/InspectorPanel';
 import { Oscilloscope } from './components/Oscilloscope';
 import { AiAssistantBar } from './components/AiAssistantBar';
 import {
+  AdminModal,
+  type AdminSchematicSummary,
+  type AdminSession,
+} from './components/AdminModal';
+import { LocalCircuitsModal } from './components/LocalCircuitsModal';
+import {
   ChevronDown,
   Download,
+  FolderCog,
   Moon,
   PanelLeft,
   PanelRight,
@@ -52,6 +59,8 @@ import {
   Play,
   Redo2,
   RotateCcw,
+  Shield,
+  ShieldCheck,
   Sparkles,
   StepForward,
   Sun,
@@ -86,6 +95,13 @@ const EMPTY_SELECTION: MultiSelection = { componentIds: [], wireIds: [], probeId
 
 function uid(prefix: string): string {
   return `${prefix}_${Math.random().toString(36).slice(2, 9)}`;
+}
+
+function circuitsEqual(a: CircuitState, b: CircuitState): boolean {
+  return (
+    JSON.stringify({ components: a.components, wires: a.wires, probes: a.probes }) ===
+    JSON.stringify({ components: b.components, wires: b.wires, probes: b.probes })
+  );
 }
 
 function getDefaultSimSettingsForPreset(presetId: string): { speed: number; scopeWindow: number } {
@@ -176,12 +192,14 @@ function getInitialCircuitSetup(): {
         } else {
           const isSingleEndedAmp = validComponents.some((c) => c.id === 'pot_vol') && !isPushPullBassman;
           const savedList = loadSavedCircuits();
+          const isDbPresetId = typeof parsed.id === 'string' && /^db:\d+$/.test(parsed.id);
           const matchedId = isPushPullBassman
             ? 'bassman_5f6a'
             : isSingleEndedAmp
             ? 'se_tube_amp'
             : PRESET_CIRCUITS.some((p) => p.id === parsed.id) ||
-              savedList.some((p) => p.id === parsed.id)
+              savedList.some((p) => p.id === parsed.id) ||
+              isDbPresetId
             ? parsed.id
             : PRESET_CIRCUITS[0].id;
           const defaults = getDefaultSimSettingsForPreset(matchedId);
@@ -220,7 +238,7 @@ export default function App() {
   const [darkMode, setDarkMode] = useState(true);
   const [savedCircuits, setSavedCircuits] = useState<CircuitDocument[]>(loadSavedCircuits);
   const [activePresetId, setActivePresetId] = useState<string>(initialSetup.presetId);
-  const [pendingExportFormat, setPendingExportFormat] = useState<'json' | 'asc' | 'cir' | null>(null);
+  const [showSaveLocalModal, setShowSaveLocalModal] = useState(false);
   const [exportNameInput, setExportNameInput] = useState('');
 
   // Circuit document state
@@ -236,6 +254,14 @@ export default function App() {
   const [showPalette, setShowPalette] = useState(false);
   const [showInspector, setShowInspector] = useState(false);
   const [showExportMenu, setShowExportMenu] = useState(false);
+  const [showLocalManager, setShowLocalManager] = useState(false);
+  const [showAdminModal, setShowAdminModal] = useState(false);
+  const [adminSession, setAdminSession] = useState<AdminSession | null>(null);
+  const [dbSchematics, setDbSchematics] = useState<AdminSchematicSummary[]>([]);
+  const [activeDbSchematicId, setActiveDbSchematicId] = useState<number | null>(() => {
+    const match = /^db:(\d+)$/.exec(initialSetup.presetId);
+    return match ? Number(match[1]) : null;
+  });
   const [showAiAssistant, setShowAiAssistant] = useState<boolean>(() => {
     try {
       const saved = localStorage.getItem('voltaic_ai_assistant_open');
@@ -244,7 +270,7 @@ export default function App() {
     } catch {
       // Ignore storage errors
     }
-    return typeof window !== 'undefined' ? window.innerWidth >= 768 : true;
+    return false;
   });
 
   useEffect(() => {
@@ -318,15 +344,22 @@ export default function App() {
     }
   }, [savedCircuits]);
 
-  // Focus export name modal input when opened
+  // Focus save circuit modal input when opened
   useEffect(() => {
-    if (pendingExportFormat) {
-      window.setTimeout(() => exportNameInputRef.current?.focus(), 0);
+    if (showSaveLocalModal) {
+      window.setTimeout(() => {
+        exportNameInputRef.current?.focus();
+        exportNameInputRef.current?.select();
+      }, 0);
     }
-  }, [pendingExportFormat]);
+  }, [showSaveLocalModal]);
 
   // Persist to localStorage
   useEffect(() => {
+    const dbMatch = /^db:(\d+)$/.exec(activePresetId);
+    const dbName = dbMatch
+      ? dbSchematics.find((s) => s.id === Number(dbMatch[1]))?.name
+      : undefined;
     try {
       localStorage.setItem(
         STORAGE_KEY,
@@ -335,6 +368,7 @@ export default function App() {
           name:
             PRESET_CIRCUITS.find((p) => p.id === activePresetId)?.name ??
             savedCircuits.find((p) => p.id === activePresetId)?.name ??
+            dbName ??
             'Saved Circuit',
           description: '',
           ...circuit,
@@ -343,7 +377,67 @@ export default function App() {
     } catch {
       // ignore quota errors
     }
-  }, [circuit, activePresetId, savedCircuits]);
+  }, [circuit, activePresetId, savedCircuits, dbSchematics]);
+
+  // Quietly load database-saved schematics if a backend is available (no errors in standalone mode)
+  useEffect(() => {
+    const controller = new AbortController();
+    const timeoutId = window.setTimeout(() => controller.abort(), 4000);
+    let cancelled = false;
+
+    const loadDbSchematics = async () => {
+      try {
+        const res = await fetch('/api/schematics', { signal: controller.signal });
+        const contentType = res.headers.get('content-type') ?? '';
+        if (!res.ok || !contentType.includes('application/json')) {
+          if (!cancelled && initialSetup.presetId.startsWith('db:')) {
+            setActivePresetId((curr) => (curr.startsWith('db:') ? 'blank' : curr));
+            setActiveDbSchematicId(null);
+          }
+          return;
+        }
+        const data = (await res.json()) as { schematics?: unknown };
+        if (cancelled) return;
+        const list = Array.isArray(data.schematics)
+          ? (data.schematics.filter(
+              (item): item is AdminSchematicSummary =>
+                !!item &&
+                typeof item === 'object' &&
+                typeof (item as AdminSchematicSummary).id === 'number' &&
+                typeof (item as AdminSchematicSummary).name === 'string'
+            ))
+          : [];
+        setDbSchematics(list);
+        if (initialSetup.presetId.startsWith('db:')) {
+          const targetId = Number(initialSetup.presetId.slice(3));
+          const exists = list.some((s) => s.id === targetId);
+          if (!exists) {
+            setActivePresetId((curr) => (curr === initialSetup.presetId ? 'blank' : curr));
+            setActiveDbSchematicId((curr) => (curr === targetId ? null : curr));
+          } else {
+            const matched = list.find((s) => s.id === targetId);
+            if (matched && !lastSuggestedNameRef.current) {
+              lastSuggestedNameRef.current = matched.name;
+            }
+          }
+        }
+      } catch {
+        if (!cancelled && initialSetup.presetId.startsWith('db:')) {
+          setActivePresetId((curr) => (curr.startsWith('db:') ? 'blank' : curr));
+          setActiveDbSchematicId(null);
+        }
+      } finally {
+        window.clearTimeout(timeoutId);
+      }
+    };
+
+    void loadDbSchematics();
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timeoutId);
+      controller.abort();
+    };
+  }, [initialSetup.presetId]);
 
   const commitCircuit = useCallback(
     (updater: (prev: CircuitState) => CircuitState, recordHistory = true) => {
@@ -562,13 +656,65 @@ export default function App() {
     };
   }, []);
 
-  // Load preset or user-saved circuit
+  // Load preset, localStorage circuit, or database schematic
   const loadPreset = (presetId: string) => {
+    const dbMatch = /^db:(\d+)$/.exec(presetId);
+    if (dbMatch) {
+      const dbId = Number(dbMatch[1]);
+      void (async () => {
+        try {
+          const res = await fetch(`/api/schematics/${dbId}`);
+          const contentType = res.headers.get('content-type') ?? '';
+          if (!res.ok || !contentType.includes('application/json')) return;
+          const data = (await res.json()) as {
+            schematic?: {
+              id: number;
+              name: string;
+              components: CircuitComponent[];
+              wires: CircuitWire[];
+              probes: CircuitProbe[];
+            };
+          };
+          const schematic = data.schematic;
+          if (
+            !schematic ||
+            !Array.isArray(schematic.components) ||
+            !Array.isArray(schematic.wires)
+          ) {
+            return;
+          }
+          setActivePresetId(`db:${schematic.id}`);
+          setActiveDbSchematicId(schematic.id);
+          lastSuggestedNameRef.current = schematic.name;
+          setUndoStack([]);
+          setRedoStack([]);
+          setCircuit({
+            components: schematic.components,
+            wires: schematic.wires,
+            probes: Array.isArray(schematic.probes) ? schematic.probes : [],
+          });
+          setMultiSelection(EMPTY_SELECTION);
+          const { speed, scopeWindow } = getDefaultSimSettingsForPreset('blank');
+          setSimSpeed(speed);
+          setScopeWindowSec(scopeWindow);
+          solverRef.current = createSolverState();
+          audioRef.current?.stop();
+          audioRef.current?.clearBuffer();
+          setScopeSamples([]);
+          setIsRunning(false);
+        } catch {
+          // Silently ignore if backend is unavailable
+        }
+      })();
+      return;
+    }
+
     const preset =
       PRESET_CIRCUITS.find((p) => p.id === presetId) ??
       savedCircuits.find((p) => p.id === presetId);
     if (!preset) return;
     setActivePresetId(presetId);
+    setActiveDbSchematicId(null);
     lastSuggestedNameRef.current = presetId === 'blank' ? '' : preset.name;
     const nextState: CircuitState = {
       components: structuredClone(preset.components),
@@ -1057,10 +1203,18 @@ export default function App() {
   ]);
 
   // Export (JSON, LTspice .asc Schematic, LTspice .cir Netlist) & Import
-  const getActiveCircuitName = (): string =>
-    PRESET_CIRCUITS.find((p) => p.id === activePresetId)?.name ??
-    savedCircuits.find((p) => p.id === activePresetId)?.name ??
-    'Custom Circuit';
+  const getActiveCircuitName = (): string => {
+    const presetName = PRESET_CIRCUITS.find((p) => p.id === activePresetId)?.name;
+    if (presetName) return presetName;
+    const savedName = savedCircuits.find((p) => p.id === activePresetId)?.name;
+    if (savedName) return savedName;
+    const dbMatch = /^db:(\d+)$/.exec(activePresetId);
+    if (dbMatch) {
+      const dbName = dbSchematics.find((s) => s.id === Number(dbMatch[1]))?.name;
+      if (dbName) return dbName;
+    }
+    return 'Custom Circuit';
+  };
 
   const buildCurrentDoc = (overrideId?: string, overrideName?: string): CircuitDocument => ({
     id: overrideId ?? activePresetId,
@@ -1091,46 +1245,58 @@ export default function App() {
     }
   };
 
-  const requestExport = (format: 'json' | 'asc' | 'cir') => {
-    setShowExportMenu(false);
-    if (activePresetId === 'blank') {
-      setExportNameInput(lastSuggestedNameRef.current);
-      setPendingExportFormat(format);
-      return;
-    }
-    if (savedCircuits.some((p) => p.id === activePresetId)) {
-      setSavedCircuits((prev) =>
-        prev.map((item) =>
-          item.id === activePresetId
-            ? {
-                ...item,
-                components: structuredClone(circuit.components),
-                wires: structuredClone(circuit.wires),
-                probes: structuredClone(circuit.probes),
-              }
-            : item
-        )
-      );
-    }
-    executeExport(format, buildCurrentDoc());
+  const findSavedByName = (name: string): CircuitDocument | undefined => {
+    const normalized = name.trim().toLowerCase();
+    if (!normalized) return undefined;
+    return savedCircuits.find((p) => p.name.trim().toLowerCase() === normalized);
   };
 
-  const handleConfirmNamedExport = (e: React.FormEvent) => {
+  const openSaveLocalModal = () => {
+    setShowExportMenu(false);
+    const activeSaved = savedCircuits.find((p) => p.id === activePresetId);
+    const suggested =
+      activePresetId === 'blank'
+        ? lastSuggestedNameRef.current
+        : activeSaved
+        ? activeSaved.name
+        : getActiveCircuitName();
+    setExportNameInput(suggested);
+    setShowSaveLocalModal(true);
+  };
+
+  const handleConfirmSaveLocal = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!pendingExportFormat) return;
+    if (!showSaveLocalModal) return;
     const cleanName = exportNameInput.trim();
     if (!cleanName) return;
 
-    const newId = `custom_${Date.now()}`;
-    const doc = buildCurrentDoc(newId, cleanName);
-    const format = pendingExportFormat;
-    setPendingExportFormat(null);
+    const existing = findSavedByName(cleanName);
+    setShowSaveLocalModal(false);
     setExportNameInput('');
 
-    // 1. Download file with chosen name
-    executeExport(format, doc);
+    if (existing) {
+      if (!circuitsEqual(existing, circuit)) {
+        setSavedCircuits((prev) =>
+          prev.map((item) =>
+            item.id === existing.id
+              ? {
+                  ...item,
+                  name: cleanName,
+                  components: structuredClone(circuit.components),
+                  wires: structuredClone(circuit.wires),
+                  probes: structuredClone(circuit.probes),
+                }
+              : item
+          )
+        );
+      }
+      setActivePresetId(existing.id);
+      setActiveDbSchematicId(null);
+      lastSuggestedNameRef.current = existing.name;
+      return;
+    }
 
-    // 2. Add to saved circuits list with that name and select it
+    const newId = `custom_${Date.now()}`;
     setSavedCircuits((prev) => [
       ...prev,
       {
@@ -1143,12 +1309,13 @@ export default function App() {
       },
     ]);
     setActivePresetId(newId);
+    setActiveDbSchematicId(null);
     lastSuggestedNameRef.current = cleanName;
   };
 
-  const handleExportJson = () => requestExport('json');
-  const handleExportLtspiceAsc = () => requestExport('asc');
-  const handleExportLtspiceCir = () => requestExport('cir');
+  const handleExportJson = () => executeExport('json', buildCurrentDoc());
+  const handleExportLtspiceAsc = () => executeExport('asc', buildCurrentDoc());
+  const handleExportLtspiceCir = () => executeExport('cir', buildCurrentDoc());
 
   const handleImportJson = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -1246,6 +1413,15 @@ export default function App() {
                 ))}
               </optgroup>
             )}
+            {dbSchematics.length > 0 && (
+              <optgroup label="Database">
+                {dbSchematics.map((s) => (
+                  <option key={`db:${s.id}`} value={`db:${s.id}`}>
+                    {s.name}
+                  </option>
+                ))}
+              </optgroup>
+            )}
           </select>
 
           <div className="hidden md:block w-px h-5 bg-slate-200 dark:bg-slate-800 mx-1" />
@@ -1287,8 +1463,8 @@ export default function App() {
                   ? 'border-cyan-500 bg-cyan-500/15 text-cyan-600 dark:text-cyan-400'
                   : 'border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
               }`}
-              title="Export Circuit (LTspice / JSON)"
-              aria-label="Export Circuit"
+              title="Import / Export Circuit"
+              aria-label="Import or Export Circuit"
               aria-expanded={showExportMenu}
             >
               <Download className="w-4 h-4" />
@@ -1322,16 +1498,69 @@ export default function App() {
                 </button>
                 <div className="my-1 border-t border-slate-200 dark:border-slate-800" />
                 <button
-                  onClick={handleExportJson}
+                  onClick={openSaveLocalModal}
                   className="w-full px-3 py-2 text-left hover:bg-slate-100 dark:hover:bg-slate-800/70 transition-colors"
                 >
                   <div className="text-xs font-semibold text-slate-800 dark:text-slate-100">
-                    Voltaic Circuit (.json)
+                    Save Circuit (.json)
                   </div>
                   <div className="text-[11px] text-slate-500 dark:text-slate-400">
-                    Save & re-import in Voltaic Lab
+                    Save to local store
                   </div>
                 </button>
+                <button
+                  onClick={handleExportJson}
+                  className="w-full px-3 py-2 text-left hover:bg-slate-100 dark:hover:bg-slate-800/70 transition-colors flex items-center gap-2"
+                >
+                  <Download className="w-3.5 h-3.5 text-slate-500 dark:text-slate-400 shrink-0" />
+                  <div className="min-w-0">
+                    <div className="text-xs font-semibold text-slate-800 dark:text-slate-100">
+                      Export JSON…
+                    </div>
+                    <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                      Download circuit as a .json file
+                    </div>
+                  </div>
+                </button>
+                <button
+                  onClick={() => {
+                    setShowExportMenu(false);
+                    fileInputRef.current?.click();
+                  }}
+                  className="w-full px-3 py-2 text-left hover:bg-slate-100 dark:hover:bg-slate-800/70 transition-colors flex items-center gap-2"
+                >
+                  <Upload className="w-3.5 h-3.5 text-slate-500 dark:text-slate-400 shrink-0" />
+                  <div className="min-w-0">
+                    <div className="text-xs font-semibold text-slate-800 dark:text-slate-100">
+                      Import JSON…
+                    </div>
+                    <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                      Load a saved .json circuit file
+                    </div>
+                  </div>
+                </button>
+                {savedCircuits.length > 0 && (
+                  <>
+                    <div className="my-1 border-t border-slate-200 dark:border-slate-800" />
+                    <button
+                      onClick={() => {
+                        setShowExportMenu(false);
+                        setShowLocalManager(true);
+                      }}
+                      className="w-full px-3 py-2 text-left hover:bg-slate-100 dark:hover:bg-slate-800/70 transition-colors flex items-center gap-2"
+                    >
+                      <FolderCog className="w-3.5 h-3.5 text-cyan-500 shrink-0" />
+                      <div className="min-w-0">
+                        <div className="text-xs font-semibold text-slate-800 dark:text-slate-100">
+                          Manage local circuits ({savedCircuits.length})
+                        </div>
+                        <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                          Rename or delete browser-saved copies
+                        </div>
+                      </div>
+                    </button>
+                  </>
+                )}
               </div>
             )}
           </div>
@@ -1432,6 +1661,23 @@ export default function App() {
           </button>
 
           <button
+            onClick={() => setShowAdminModal(true)}
+            className={`p-1.5 rounded border transition-colors ${
+              adminSession
+                ? 'border-emerald-500/50 bg-emerald-500/15 text-emerald-600 dark:text-emerald-400'
+                : 'border-slate-200 dark:border-slate-800 text-slate-500 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 hover:text-slate-700 dark:hover:text-slate-200'
+            }`}
+            title={adminSession ? `Admin Mode (${adminSession.email})` : 'Admin Mode (Google Sign-In)'}
+            aria-label="Admin Mode"
+          >
+            {adminSession ? (
+              <ShieldCheck className="w-4 h-4" />
+            ) : (
+              <Shield className="w-4 h-4" />
+            )}
+          </button>
+
+          <button
             onClick={() => setDarkMode((d) => !d)}
             className="hidden sm:flex p-1.5 rounded border border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
             title="Toggle Light / Dark Theme"
@@ -1513,6 +1759,16 @@ export default function App() {
         onClose={() => setShowAiAssistant(false)}
         onSwitchToBlank={handleSwitchToBlankForAi}
         currentCircuit={circuit}
+        isAdmin={Boolean(adminSession)}
+        adminAiLabel={
+          adminSession
+            ? `${adminSession.aiConfig.model.replace(/^gemini-/, '')}${
+                adminSession.aiConfig.thinkingLevel
+                  ? ` · ${adminSession.aiConfig.thinkingLevel}`
+                  : ''
+              }`
+            : undefined
+        }
         onApplyCircuit={(result) => {
           commitCircuit(() => ({
             components: result.components,
@@ -1704,52 +1960,143 @@ export default function App() {
         />
       </div>
 
-      {/* Name Circuit Modal when downloading from Blank Canvas */}
-      {pendingExportFormat && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-xs p-4"
-          onClick={() => setPendingExportFormat(null)}
-        >
-          <form
-            onSubmit={handleConfirmNamedExport}
-            onClick={(e) => e.stopPropagation()}
-            className="w-full max-w-sm rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#111622] p-4 shadow-2xl"
+      {/* Save Circuit Modal (local store only) */}
+      {showSaveLocalModal && (() => {
+        const trimmedName = exportNameInput.trim();
+        const existingMatch = findSavedByName(trimmedName);
+        const matchChanged = existingMatch ? !circuitsEqual(existingMatch, circuit) : false;
+        const submitLabel = existingMatch
+          ? matchChanged
+            ? 'Overwrite'
+            : 'Close'
+          : 'Save';
+
+        return (
+          <div
+            className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-xs p-4"
+            onClick={() => setShowSaveLocalModal(false)}
           >
-            <h2 className="text-sm font-semibold text-slate-900 dark:text-white">
-              Name your circuit
-            </h2>
-            <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-              Your .{pendingExportFormat} file will download and this circuit will be added to your circuit list.
-            </p>
-            <input
-              ref={exportNameInputRef}
-              type="text"
-              value={exportNameInput}
-              onChange={(e) => setExportNameInput(e.target.value)}
-              maxLength={60}
-              placeholder="e.g. My Tube Preamp"
-              className="mt-3 w-full px-2.5 py-2 text-xs rounded border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-[#0B0E14] text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none focus:border-cyan-500"
-              aria-label="Circuit Name"
-            />
-            <div className="mt-3 flex items-center justify-end gap-2">
-              <button
-                type="button"
-                onClick={() => setPendingExportFormat(null)}
-                className="px-3 py-1.5 rounded text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
-              >
-                Cancel
-              </button>
-              <button
-                type="submit"
-                disabled={exportNameInput.trim().length === 0}
-                className="px-3 py-1.5 rounded text-xs font-semibold bg-cyan-500 hover:bg-cyan-400 disabled:bg-slate-200 dark:disabled:bg-slate-800 disabled:text-slate-500 text-slate-950 transition-colors"
-              >
-                Download & Save
-              </button>
-            </div>
-          </form>
-        </div>
-      )}
+            <form
+              onSubmit={handleConfirmSaveLocal}
+              onClick={(e) => e.stopPropagation()}
+              className="w-full max-w-sm rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#111622] p-4 shadow-2xl"
+            >
+              <h2 className="text-sm font-semibold text-slate-900 dark:text-white">
+                {existingMatch && matchChanged ? 'Overwrite saved circuit?' : 'Save circuit'}
+              </h2>
+              <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+                Save this circuit to your browser&apos;s local circuit list.
+              </p>
+              <input
+                ref={exportNameInputRef}
+                type="text"
+                value={exportNameInput}
+                onChange={(e) => setExportNameInput(e.target.value)}
+                maxLength={60}
+                placeholder="e.g. My Tube Preamp"
+                className="mt-3 w-full px-2.5 py-2 text-xs rounded border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-[#0B0E14] text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none focus:border-cyan-500"
+                aria-label="Circuit Name"
+              />
+              {existingMatch && matchChanged && (
+                <p className="mt-2 rounded border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-800 dark:text-amber-200">
+                  &ldquo;{existingMatch.name}&rdquo; is already saved locally and has changed. Overwrite it, or enter a new name to save a copy.
+                </p>
+              )}
+              {existingMatch && !matchChanged && (
+                <p className="mt-2 text-[11px] text-slate-500 dark:text-slate-400">
+                  Already saved locally with the same circuit.
+                </p>
+              )}
+              <div className="mt-3 flex items-center justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setShowSaveLocalModal(false)}
+                  className="px-3 py-1.5 rounded text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={trimmedName.length === 0}
+                  className="px-3 py-1.5 rounded text-xs font-semibold bg-cyan-500 hover:bg-cyan-400 disabled:bg-slate-200 dark:disabled:bg-slate-800 disabled:text-slate-500 text-slate-950 transition-colors"
+                >
+                  {submitLabel}
+                </button>
+              </div>
+            </form>
+          </div>
+        );
+      })()}
+      <AdminModal
+        isOpen={showAdminModal}
+        onClose={() => setShowAdminModal(false)}
+        session={adminSession}
+        onSessionChange={(next) => {
+          setAdminSession(next);
+        }}
+        currentCircuit={circuit}
+        suggestedName={
+          lastSuggestedNameRef.current ||
+          getActiveCircuitName() ||
+          'My Schematic'
+        }
+        activeDbSchematicId={activeDbSchematicId}
+        onSchematicsChanged={(nextList) => {
+          setDbSchematics(nextList);
+          setActivePresetId((curr) => {
+            if (!curr.startsWith('db:')) return curr;
+            const id = Number(curr.slice(3));
+            return nextList.some((s) => s.id === id) ? curr : 'blank';
+          });
+          setActiveDbSchematicId((curr) => {
+            if (curr === null) return null;
+            return nextList.some((s) => s.id === curr) ? curr : null;
+          });
+        }}
+        onLoadSchematic={(schematic) => {
+          commitCircuit(() => ({
+            components: schematic.components,
+            wires: schematic.wires,
+            probes: schematic.probes,
+          }));
+          setActivePresetId(`db:${schematic.id}`);
+          setActiveDbSchematicId(schematic.id);
+          lastSuggestedNameRef.current = schematic.name;
+          setMultiSelection(EMPTY_SELECTION);
+          solverRef.current = createSolverState();
+          audioRef.current?.stop();
+          audioRef.current?.clearBuffer();
+          setScopeSamples([]);
+          setIsRunning(false);
+        }}
+      />
+      <LocalCircuitsModal
+        isOpen={showLocalManager}
+        onClose={() => setShowLocalManager(false)}
+        circuits={savedCircuits}
+        activeId={activePresetId}
+        onLoad={(id) => loadPreset(id)}
+        onRename={(id, newName) => {
+          setSavedCircuits((prev) =>
+            prev.map((item) => (item.id === id ? { ...item, name: newName } : item))
+          );
+          if (activePresetId === id) {
+            lastSuggestedNameRef.current = newName;
+          }
+        }}
+        onDelete={(id) => {
+          setSavedCircuits((prev) => prev.filter((item) => item.id !== id));
+          if (activePresetId === id) {
+            setActivePresetId('blank');
+          }
+        }}
+        onClearAll={() => {
+          setSavedCircuits([]);
+          if (savedCircuits.some((item) => item.id === activePresetId)) {
+            setActivePresetId('blank');
+          }
+        }}
+      />
     </div>
   );
 }
