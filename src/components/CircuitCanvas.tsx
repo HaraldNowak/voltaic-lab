@@ -22,6 +22,10 @@ import {
   RotateCw,
   RotateCcw,
   FlipHorizontal,
+  Copy,
+  Scissors,
+  ClipboardPaste,
+  Check,
   Trash2,
   X,
 } from 'lucide-react';
@@ -55,6 +59,11 @@ interface CircuitCanvasProps {
   onAddWires: (segments: Array<{ x1: number; y1: number; x2: number; y2: number }>) => void;
   onDeleteItem: (kind: 'component' | 'wire' | 'probe', id: string) => void;
   onDeleteMany: (sel: MultiSelection) => void;
+  clipboardCount?: number;
+  onCopySelection?: (sel: MultiSelection) => void;
+  onCutSelection?: (sel: MultiSelection) => void;
+  onPasteClipboard?: () => void;
+  onClearClipboard?: () => void;
   onToggleSwitch: (id: string) => void;
   onSetMomentaryState?: (id: string, closed: boolean) => void;
   onAddVoltageProbe: (x: number, y: number) => void;
@@ -119,14 +128,96 @@ function segmentsIntersect(
   return false;
 }
 
+function segmentCrossesPolygonBoundary(
+  x1: number,
+  y1: number,
+  x2: number,
+  y2: number,
+  polygon: Point[]
+): boolean {
+  for (let i = 0, j = polygon.length - 1; i < polygon.length; j = i++) {
+    if (segmentsIntersect(x1, y1, x2, y2, polygon[j].x, polygon[j].y, polygon[i].x, polygon[i].y)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function wireIntersectsPolygon(w: CircuitWire, polygon: Point[]): boolean {
   if (pointInPolygon(w.x1, w.y1, polygon) || pointInPolygon(w.x2, w.y2, polygon)) {
     return true;
   }
-  for (let i = 0, j = polygon.length - 1; i < polygon.length; j = i++) {
-    if (segmentsIntersect(w.x1, w.y1, w.x2, w.y2, polygon[j].x, polygon[j].y, polygon[i].x, polygon[i].y)) {
-      return true;
-    }
+  return segmentCrossesPolygonBoundary(w.x1, w.y1, w.x2, w.y2, polygon);
+}
+
+function wireCompletelyInPolygon(w: CircuitWire, polygon: Point[]): boolean {
+  return (
+    pointInPolygon(w.x1, w.y1, polygon) &&
+    pointInPolygon(w.x2, w.y2, polygon) &&
+    !segmentCrossesPolygonBoundary(w.x1, w.y1, w.x2, w.y2, polygon)
+  );
+}
+
+function componentIntersectsPolygon(c: CircuitComponent, polygon: Point[]): boolean {
+  if (pointInPolygon(c.x, c.y, polygon)) return true;
+
+  const terms = getComponentTerminals(c);
+  let minX = c.x;
+  let maxX = c.x;
+  let minY = c.y;
+  let maxY = c.y;
+
+  for (const t of terms) {
+    if (pointInPolygon(t.x, t.y, polygon)) return true;
+    minX = Math.min(minX, t.x);
+    maxX = Math.max(maxX, t.x);
+    minY = Math.min(minY, t.y);
+    maxY = Math.max(maxY, t.y);
+  }
+
+  // Expand bounding box to cover the visible symbol body around the center
+  if (c.type === 'ground') {
+    minX = Math.min(minX, c.x - 14);
+    maxX = Math.max(maxX, c.x + 14);
+    maxY = Math.max(maxY, c.y + 24);
+  } else if (c.type === 'opamp' || c.type === 'transformer') {
+    minX = Math.min(minX, c.x - 24);
+    maxX = Math.max(maxX, c.x + 24);
+    minY = Math.min(minY, c.y - 24);
+    maxY = Math.max(maxY, c.y + 24);
+  } else if (terms.length === 2) {
+    const vertical = c.rotation === 90 || c.rotation === 270;
+    const padX = vertical ? 16 : 0;
+    const padY = vertical ? 0 : 16;
+    minX -= padX;
+    maxX += padX;
+    minY -= padY;
+    maxY += padY;
+  } else {
+    minX = Math.min(minX, c.x - 20);
+    maxX = Math.max(maxX, c.x + 20);
+    minY = Math.min(minY, c.y - 20);
+    maxY = Math.max(maxY, c.y + 20);
+  }
+
+  // Check if any lasso vertex falls inside the component box
+  for (const pt of polygon) {
+    if (pt.x >= minX && pt.x <= maxX && pt.y >= minY && pt.y <= maxY) return true;
+  }
+
+  const corners: Point[] = [
+    { x: minX, y: minY },
+    { x: maxX, y: minY },
+    { x: maxX, y: maxY },
+    { x: minX, y: maxY },
+  ];
+  for (const pt of corners) {
+    if (pointInPolygon(pt.x, pt.y, polygon)) return true;
+  }
+  for (let i = 0; i < 4; i++) {
+    const a = corners[i];
+    const b = corners[(i + 1) % 4];
+    if (segmentCrossesPolygonBoundary(a.x, a.y, b.x, b.y, polygon)) return true;
   }
   return false;
 }
@@ -135,12 +226,25 @@ function getItemsInLasso(
   polygon: Point[],
   components: CircuitComponent[],
   wires: CircuitWire[],
-  probes: CircuitProbe[]
+  probes: CircuitProbe[],
+  requireFullContainment = false
 ): MultiSelection {
   if (polygon.length < 3) return EMPTY_SELECTION;
   const compById = new Map(components.map((c) => [c.id, c]));
-  const componentIds = components.filter((c) => pointInPolygon(c.x, c.y, polygon)).map((c) => c.id);
-  const wireIds = wires.filter((w) => wireIntersectsPolygon(w, polygon)).map((w) => w.id);
+  const componentIds = components
+    .filter((c) =>
+      requireFullContainment
+        ? componentIntersectsPolygon(c, polygon)
+        : pointInPolygon(c.x, c.y, polygon)
+    )
+    .map((c) => c.id);
+  const wireIds = wires
+    .filter((w) =>
+      requireFullContainment
+        ? wireCompletelyInPolygon(w, polygon)
+        : wireIntersectsPolygon(w, polygon)
+    )
+    .map((w) => w.id);
   const probeIds = probes
     .filter((p) => {
       let px = p.x;
@@ -305,6 +409,11 @@ export const CircuitCanvas: React.FC<CircuitCanvasProps> = ({
   onAddWires,
   onDeleteItem,
   onDeleteMany,
+  clipboardCount = 0,
+  onCopySelection,
+  onCutSelection,
+  onPasteClipboard,
+  onClearClipboard,
   onToggleSwitch,
   onSetMomentaryState,
   onAddVoltageProbe,
@@ -330,6 +439,13 @@ export const CircuitCanvas: React.FC<CircuitCanvasProps> = ({
   const [hoveredCompId, setHoveredCompId] = useState<string | null>(null);
   const [hoveredWireId, setHoveredWireId] = useState<string | null>(null);
   const [hoveredNodeKey, setHoveredNodeKey] = useState<string | null>(null);
+  const [copiedFlash, setCopiedFlash] = useState(false);
+  useEffect(() => {
+    if (!copiedFlash) return;
+    const t = window.setTimeout(() => setCopiedFlash(false), 1200);
+    return () => window.clearTimeout(t);
+  }, [copiedFlash]);
+
   const [lasso, setLasso] = useState<{ kind: 'select' | 'delete'; points: Point[]; additive: boolean } | null>(null);
 
   const selectedCompIds = useMemo(() => new Set(multiSelection.componentIds), [multiSelection.componentIds]);
@@ -1118,7 +1234,7 @@ export const CircuitCanvas: React.FC<CircuitCanvasProps> = ({
         }
       } else if (kind === 'select') {
         if (moved && pts.length >= 3) {
-          const hit = getItemsInLasso(pts, components, wires, probes);
+          const hit = getItemsInLasso(pts, components, wires, probes, true);
           onSetSelection(additive ? mergeSelections(multiSelection, hit) : hit);
         } else if (!additive) {
           onSetSelection(EMPTY_SELECTION);
@@ -1703,9 +1819,44 @@ export const CircuitCanvas: React.FC<CircuitCanvasProps> = ({
 
       {/* Bottom-Left Live Probe HUD, Mobile Quick Edit, & Mode Hint */}
       <div className="absolute bottom-2.5 left-2.5 right-2.5 sm:right-auto sm:bottom-3 sm:left-3 flex flex-col items-start gap-1.5 pointer-events-none">
+        {clipboardCount > 0 && onPasteClipboard && (
+          <div
+            className="pointer-events-auto flex items-center gap-1 bg-white/95 dark:bg-[#111622]/95 border border-cyan-500/40 rounded-md p-1 shadow-sm backdrop-blur-sm"
+            onPointerDown={(e) => e.stopPropagation()}
+            onPointerUp={(e) => e.stopPropagation()}
+          >
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                onPasteClipboard();
+              }}
+              className="px-2 py-1 rounded bg-cyan-500/15 hover:bg-cyan-500/25 text-cyan-700 dark:text-cyan-300 text-[11px] font-semibold flex items-center gap-1 transition-colors whitespace-nowrap"
+              title="Paste copied circuit items (Ctrl+V)"
+            >
+              <ClipboardPaste className="w-3.5 h-3.5" />
+              <span>Paste ({clipboardCount})</span>
+            </button>
+            {onClearClipboard && (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onClearClipboard();
+                }}
+                className="p-1 rounded text-slate-500 hover:text-slate-900 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+                title="Clear clipboard"
+                aria-label="Clear clipboard"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            )}
+          </div>
+        )}
+
         {multiTotal >= 2 && (
           <div
-            className="pointer-events-auto flex items-center gap-1.5 bg-white/95 dark:bg-[#111622]/95 border border-cyan-500/40 rounded-md px-2 py-1 text-xs shadow-sm backdrop-blur-sm"
+            className="pointer-events-auto flex flex-wrap items-center gap-1 bg-white/95 dark:bg-[#111622]/95 border border-cyan-500/40 rounded-md px-2 py-1 text-xs shadow-sm backdrop-blur-sm"
             onPointerDown={(e) => e.stopPropagation()}
             onPointerUp={(e) => e.stopPropagation()}
           >
@@ -1716,15 +1867,50 @@ export const CircuitCanvas: React.FC<CircuitCanvasProps> = ({
               ({multiSelection.componentIds.length}P · {multiSelection.wireIds.length}W
               {multiSelection.probeIds.length > 0 ? ` · ${multiSelection.probeIds.length}Pr` : ''})
             </span>
+            {onCopySelection && (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onCopySelection(multiSelection);
+                  setCopiedFlash(true);
+                }}
+                className="px-2 py-1 rounded bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-[11px] font-semibold flex items-center gap-1 transition-colors whitespace-nowrap"
+                title="Copy selected items (Ctrl+C)"
+              >
+                {copiedFlash ? (
+                  <Check className="w-3 h-3 text-emerald-500" />
+                ) : (
+                  <Copy className="w-3 h-3" />
+                )}
+                <span>{copiedFlash ? 'Copied' : 'Copy'}</span>
+              </button>
+            )}
+            {onCutSelection && (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onCutSelection(multiSelection);
+                }}
+                className="px-2 py-1 rounded bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-[11px] font-semibold flex items-center gap-1 transition-colors whitespace-nowrap"
+                title="Cut selected items (Ctrl+X)"
+              >
+                <Scissors className="w-3 h-3" />
+                <span>Cut</span>
+              </button>
+            )}
             <button
+              type="button"
               onClick={() => onDeleteMany(multiSelection)}
-              className="ml-0.5 px-2 py-1 rounded bg-rose-500/15 hover:bg-rose-500/25 text-rose-600 dark:text-rose-400 text-[11px] font-semibold flex items-center gap-1 transition-colors whitespace-nowrap"
+              className="px-2 py-1 rounded bg-rose-500/15 hover:bg-rose-500/25 text-rose-600 dark:text-rose-400 text-[11px] font-semibold flex items-center gap-1 transition-colors whitespace-nowrap"
               title="Delete selected items (Del)"
             >
               <Trash2 className="w-3 h-3" />
               <span>Delete</span>
             </button>
             <button
+              type="button"
               onClick={() => onSetSelection(EMPTY_SELECTION)}
               className="p-1 rounded text-slate-500 hover:text-slate-900 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
               title="Clear selection"
@@ -1735,21 +1921,21 @@ export const CircuitCanvas: React.FC<CircuitCanvasProps> = ({
           </div>
         )}
 
-        {selectedKind === 'component' && selectedId && (() => {
+        {selectedKind === 'component' && selectedId && multiTotal < 2 && (() => {
           const showRotateFlip = tool !== 'pan' && Boolean(onRotateComponent || onFlipComponent);
+          const showCopyCut = Boolean(onCopySelection || onCutSelection);
           const showEditButton = Boolean(onOpenInspector && !inspectorOpen);
-          if (!showRotateFlip && !showEditButton) return null;
+          if (!showRotateFlip && !showCopyCut && !showEditButton) return null;
           return (
             <div
-              className={`pointer-events-auto items-center gap-1 bg-white/95 dark:bg-[#111622]/95 border border-slate-200 dark:border-slate-700 rounded-md p-1 shadow-sm backdrop-blur-sm ${
-                showRotateFlip ? 'flex' : 'flex lg:hidden'
-              }`}
+              className="pointer-events-auto flex items-center gap-1 bg-white/95 dark:bg-[#111622]/95 border border-slate-200 dark:border-slate-700 rounded-md p-1 shadow-sm backdrop-blur-sm"
               onPointerDown={(e) => e.stopPropagation()}
               onPointerUp={(e) => e.stopPropagation()}
             >
               {showRotateFlip && onRotateComponent && (
                 <>
                   <button
+                    type="button"
                     onClick={(e) => {
                       e.stopPropagation();
                       onRotateComponent(selectedId, -90);
@@ -1761,6 +1947,7 @@ export const CircuitCanvas: React.FC<CircuitCanvasProps> = ({
                     <RotateCcw className="w-3.5 h-3.5" />
                   </button>
                   <button
+                    type="button"
                     onClick={(e) => {
                       e.stopPropagation();
                       onRotateComponent(selectedId, 90);
@@ -1776,6 +1963,7 @@ export const CircuitCanvas: React.FC<CircuitCanvasProps> = ({
               )}
               {showRotateFlip && onFlipComponent && (
                 <button
+                  type="button"
                   onClick={(e) => {
                     e.stopPropagation();
                     onFlipComponent(selectedId);
@@ -1787,8 +1975,42 @@ export const CircuitCanvas: React.FC<CircuitCanvasProps> = ({
                   <FlipHorizontal className="w-3.5 h-3.5" />
                 </button>
               )}
+              {showCopyCut && onCopySelection && (
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onCopySelection(multiSelection);
+                    setCopiedFlash(true);
+                  }}
+                  className="p-1.5 rounded text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+                  title="Copy (Ctrl+C)"
+                  aria-label="Copy component"
+                >
+                  {copiedFlash ? (
+                    <Check className="w-3.5 h-3.5 text-emerald-500" />
+                  ) : (
+                    <Copy className="w-3.5 h-3.5" />
+                  )}
+                </button>
+              )}
+              {showCopyCut && onCutSelection && (
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onCutSelection(multiSelection);
+                  }}
+                  className="p-1.5 rounded text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+                  title="Cut (Ctrl+X)"
+                  aria-label="Cut component"
+                >
+                  <Scissors className="w-3.5 h-3.5" />
+                </button>
+              )}
               {showEditButton && onOpenInspector && (
                 <button
+                  type="button"
                   onClick={(e) => {
                     e.stopPropagation();
                     onOpenInspector();

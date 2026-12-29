@@ -14,6 +14,7 @@ import {
 import { PRESET_CIRCUITS } from './data/presets';
 import {
   COMPONENT_CATALOG,
+  getComponentTerminals,
   nextComponentLabel,
   snapToGrid,
 } from './engine/components';
@@ -102,6 +103,85 @@ function circuitsEqual(a: CircuitState, b: CircuitState): boolean {
     JSON.stringify({ components: a.components, wires: a.wires, probes: a.probes }) ===
     JSON.stringify({ components: b.components, wires: b.wires, probes: b.probes })
   );
+}
+
+interface CircuitClipboard {
+  app: 'voltaic-lab';
+  version: 1;
+  components: CircuitComponent[];
+  wires: CircuitWire[];
+  probes: CircuitProbe[];
+}
+
+function isFiniteNum(v: unknown): v is number {
+  return typeof v === 'number' && Number.isFinite(v);
+}
+
+function parseClipboardPayload(raw: string): CircuitClipboard | null {
+  if (!raw || raw.length > 1024 * 1024) return null;
+  try {
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== 'object') return null;
+    if (!Array.isArray(parsed.components) || !Array.isArray(parsed.wires)) return null;
+    if (parsed.components.length > 500 || parsed.wires.length > 2000) return null;
+
+    const components: CircuitComponent[] = [];
+    for (const item of parsed.components) {
+      if (!item || typeof item !== 'object') return null;
+      const c = item as CircuitComponent;
+      if (
+        typeof c.id !== 'string' ||
+        typeof c.type !== 'string' ||
+        !(c.type in COMPONENT_CATALOG) ||
+        !isFiniteNum(c.x) ||
+        !isFiniteNum(c.y)
+      ) {
+        return null;
+      }
+      components.push(structuredClone(c));
+    }
+
+    const wires: CircuitWire[] = [];
+    for (const item of parsed.wires) {
+      if (!item || typeof item !== 'object') return null;
+      const w = item as CircuitWire;
+      if (
+        typeof w.id !== 'string' ||
+        !isFiniteNum(w.x1) ||
+        !isFiniteNum(w.y1) ||
+        !isFiniteNum(w.x2) ||
+        !isFiniteNum(w.y2)
+      ) {
+        return null;
+      }
+      wires.push(structuredClone(w));
+    }
+
+    const rawProbes = Array.isArray(parsed.probes) ? parsed.probes.slice(0, 32) : [];
+    const probes: CircuitProbe[] = [];
+    for (const item of rawProbes) {
+      if (!item || typeof item !== 'object') continue;
+      const p = item as CircuitProbe;
+      if (
+        typeof p.id !== 'string' ||
+        (p.kind !== 'voltage' && p.kind !== 'current') ||
+        !isFiniteNum(p.x) ||
+        !isFiniteNum(p.y)
+      ) {
+        continue;
+      }
+      probes.push(structuredClone(p));
+    }
+
+    if (components.length === 0 && wires.length === 0 && probes.length === 0) return null;
+    return { app: 'voltaic-lab', version: 1, components, wires, probes };
+  } catch {
+    return null;
+  }
+}
+
+function pointKey(x: number, y: number): string {
+  return `${Math.round(x)},${Math.round(y)}`;
 }
 
 function getDefaultSimSettingsForPreset(presetId: string): { speed: number; scopeWindow: number } {
@@ -240,6 +320,9 @@ export default function App() {
   const [activePresetId, setActivePresetId] = useState<string>(initialSetup.presetId);
   const [showSaveLocalModal, setShowSaveLocalModal] = useState(false);
   const [exportNameInput, setExportNameInput] = useState('');
+  const [clipboard, setClipboard] = useState<CircuitClipboard | null>(null);
+  const pasteOffsetRef = useRef(0);
+  const lastPasteSigRef = useRef('');
 
   // Circuit document state
   const [circuit, setCircuit] = useState<CircuitState>(initialSetup.circuit);
@@ -1109,14 +1192,198 @@ export default function App() {
     [commitCircuit]
   );
 
+  const buildSelectionClipboard = useCallback(
+    (sel: MultiSelection): CircuitClipboard | null => {
+      const cur = circuitRef.current;
+      const compIdSet = new Set(sel.componentIds);
+      const wireIdSet = new Set(sel.wireIds);
+      const probeIdSet = new Set(sel.probeIds);
+
+      const components = cur.components
+        .filter((c) => compIdSet.has(c.id))
+        .map((c) => structuredClone(c));
+
+      const termKeys = new Set<string>();
+      for (const c of components) {
+        for (const t of getComponentTerminals(c)) {
+          termKeys.add(pointKey(t.x, t.y));
+        }
+      }
+
+      const wires = cur.wires
+        .filter(
+          (w) =>
+            wireIdSet.has(w.id) ||
+            (components.length > 0 &&
+              termKeys.has(pointKey(w.x1, w.y1)) &&
+              termKeys.has(pointKey(w.x2, w.y2)))
+        )
+        .map((w) => structuredClone(w));
+
+      const probes = cur.probes
+        .filter(
+          (p) =>
+            probeIdSet.has(p.id) ||
+            (p.kind === 'current' && p.componentId !== undefined && compIdSet.has(p.componentId))
+        )
+        .map((p) => structuredClone(p));
+
+      if (components.length === 0 && wires.length === 0 && probes.length === 0) return null;
+      return { app: 'voltaic-lab', version: 1, components, wires, probes };
+    },
+    []
+  );
+
+  const handleCopySelection = useCallback(
+    (sel: MultiSelection) => {
+      const payload = buildSelectionClipboard(sel);
+      if (!payload) return;
+      setClipboard(payload);
+      pasteOffsetRef.current = 0;
+      const json = JSON.stringify(payload, null, 2);
+      lastPasteSigRef.current = json;
+      if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+        void navigator.clipboard.writeText(json).catch(() => {
+          // Ignore clipboard write errors in restricted contexts
+        });
+      }
+    },
+    [buildSelectionClipboard]
+  );
+
+  const handleCutSelection = useCallback(
+    (sel: MultiSelection) => {
+      const payload = buildSelectionClipboard(sel);
+      if (!payload) return;
+      setClipboard(payload);
+      pasteOffsetRef.current = 0;
+      const json = JSON.stringify(payload, null, 2);
+      lastPasteSigRef.current = json;
+      if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+        void navigator.clipboard.writeText(json).catch(() => {
+          // Ignore clipboard write errors in restricted contexts
+        });
+      }
+      handleDeleteMany({
+        componentIds: payload.components.map((c) => c.id),
+        wireIds: payload.wires.map((w) => w.id),
+        probeIds: payload.probes.map((p) => p.id),
+      });
+    },
+    [buildSelectionClipboard, handleDeleteMany]
+  );
+
+  const pastePayload = useCallback(
+    (payload: CircuitClipboard, sig?: string) => {
+      if (sig && sig !== lastPasteSigRef.current) {
+        pasteOffsetRef.current = 0;
+        lastPasteSigRef.current = sig;
+      }
+      pasteOffsetRef.current += 1;
+      const offset = snapToGrid(pasteOffsetRef.current * 20);
+
+      const cur = circuitRef.current;
+      const compIdMap = new Map<string, string>();
+      const newComps: CircuitComponent[] = [];
+      const runningComps = [...cur.components];
+
+      for (const orig of payload.components) {
+        const newId = uid('comp');
+        compIdMap.set(orig.id, newId);
+        const cloned: CircuitComponent = {
+          ...structuredClone(orig),
+          id: newId,
+          label: nextComponentLabel(orig.type, runningComps),
+          x: snapToGrid(orig.x + offset),
+          y: snapToGrid(orig.y + offset),
+        };
+        newComps.push(cloned);
+        runningComps.push(cloned);
+      }
+
+      const newWires: CircuitWire[] = payload.wires.map((w) => ({
+        ...structuredClone(w),
+        id: uid('wire'),
+        x1: snapToGrid(w.x1 + offset),
+        y1: snapToGrid(w.y1 + offset),
+        x2: snapToGrid(w.x2 + offset),
+        y2: snapToGrid(w.y2 + offset),
+      }));
+
+      const newProbes: CircuitProbe[] = [];
+      let probeIdx = cur.probes.length;
+      for (const p of payload.probes) {
+        if (p.kind === 'current') {
+          const mappedCompId = p.componentId ? compIdMap.get(p.componentId) : undefined;
+          if (!mappedCompId) continue;
+          const mappedComp = newComps.find((c) => c.id === mappedCompId);
+          newProbes.push({
+            ...structuredClone(p),
+            id: uid('probe'),
+            componentId: mappedCompId,
+            color: PROBE_COLORS[probeIdx % PROBE_COLORS.length],
+            x: mappedComp ? mappedComp.x : snapToGrid(p.x + offset),
+            y: mappedComp ? mappedComp.y : snapToGrid(p.y + offset),
+          });
+          probeIdx += 1;
+        } else {
+          newProbes.push({
+            ...structuredClone(p),
+            id: uid('probe'),
+            color: PROBE_COLORS[probeIdx % PROBE_COLORS.length],
+            x: snapToGrid(p.x + offset),
+            y: snapToGrid(p.y + offset),
+          });
+          probeIdx += 1;
+        }
+      }
+
+      commitCircuit((prev) => ({
+        components: [...prev.components, ...newComps],
+        wires: [...prev.wires, ...newWires],
+        probes: [...prev.probes, ...newProbes],
+      }));
+      setMultiSelection({
+        componentIds: newComps.map((c) => c.id),
+        wireIds: newWires.map((w) => w.id),
+        probeIds: newProbes.map((p) => p.id),
+      });
+      setTool('select');
+    },
+    [commitCircuit]
+  );
+
+  const handlePasteClipboard = useCallback(() => {
+    if (clipboard) {
+      pastePayload(clipboard);
+      return;
+    }
+    if (typeof navigator !== 'undefined' && navigator.clipboard?.readText) {
+      void navigator.clipboard
+        .readText()
+        .then((text) => {
+          const parsed = parseClipboardPayload(text);
+          if (parsed) {
+            setClipboard(parsed);
+            pastePayload(parsed, text);
+          }
+        })
+        .catch(() => {
+          // Ignore clipboard read permission errors
+        });
+    }
+  }, [clipboard, pastePayload]);
+
   // Global keyboard shortcuts
   useEffect(() => {
+    const isTypingTarget = (target: EventTarget | null) =>
+      target instanceof HTMLInputElement ||
+      target instanceof HTMLSelectElement ||
+      target instanceof HTMLTextAreaElement ||
+      (target instanceof HTMLElement && target.isContentEditable);
+
     const onKeyDown = (e: KeyboardEvent) => {
-      if (
-        e.target instanceof HTMLInputElement ||
-        e.target instanceof HTMLSelectElement ||
-        e.target instanceof HTMLTextAreaElement
-      ) {
+      if (isTypingTarget(e.target)) {
         return;
       }
 
@@ -1139,6 +1406,22 @@ export default function App() {
           wireIds: cur.wires.map((w) => w.id),
           probeIds: cur.probes.map((p) => p.id),
         });
+        return;
+      }
+      const hasSel =
+        validSelection.componentIds.length +
+          validSelection.wireIds.length +
+          validSelection.probeIds.length >
+        0;
+      const textSelected = (window.getSelection?.()?.toString() ?? '').length > 0;
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'c' && hasSel && !textSelected) {
+        e.preventDefault();
+        handleCopySelection(validSelection);
+        return;
+      }
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'x' && hasSel && !textSelected) {
+        e.preventDefault();
+        handleCutSelection(validSelection);
         return;
       }
 
@@ -1177,22 +1460,42 @@ export default function App() {
           break;
         case 'delete':
         case 'backspace':
-          if (
-            validSelection.componentIds.length +
-              validSelection.wireIds.length +
-              validSelection.probeIds.length >
-            0
-          ) {
+          if (hasSel) {
             handleDeleteMany(validSelection);
           }
           break;
       }
     };
+
+    const onPaste = (e: ClipboardEvent) => {
+      if (isTypingTarget(e.target)) return;
+      const text = e.clipboardData?.getData('text/plain') ?? '';
+      const parsed = parseClipboardPayload(text);
+      if (parsed) {
+        e.preventDefault();
+        setClipboard(parsed);
+        pastePayload(parsed, text);
+        return;
+      }
+      if (clipboard) {
+        e.preventDefault();
+        pastePayload(clipboard);
+      }
+    };
+
     window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
+    window.addEventListener('paste', onPaste);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('paste', onPaste);
+    };
   }, [
     handleUndo,
     handleRedo,
+    handleCopySelection,
+    handleCutSelection,
+    pastePayload,
+    clipboard,
     selectedKind,
     selectedId,
     validSelection,
@@ -1836,6 +2139,19 @@ export default function App() {
             onAddWires={handleAddWires}
             onDeleteItem={handleDeleteItem}
             onDeleteMany={handleDeleteMany}
+            clipboardCount={
+              clipboard
+                ? clipboard.components.length + clipboard.wires.length + clipboard.probes.length
+                : 0
+            }
+            onCopySelection={handleCopySelection}
+            onCutSelection={handleCutSelection}
+            onPasteClipboard={handlePasteClipboard}
+            onClearClipboard={() => {
+              setClipboard(null);
+              pasteOffsetRef.current = 0;
+              lastPasteSigRef.current = '';
+            }}
             onToggleSwitch={handleToggleSwitch}
             onSetMomentaryState={handleSetMomentaryState}
             onAddVoltageProbe={handleAddVoltageProbe}
