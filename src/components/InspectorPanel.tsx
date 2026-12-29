@@ -1339,16 +1339,36 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
           </button>
         </div>
 
-        <div className="bg-slate-50 dark:bg-[#0B0E14] p-3 rounded border border-slate-200 dark:border-slate-800 font-mono">
-          <div className="text-[10px] text-slate-400">Instantaneous Reading</div>
-          <div className="text-lg font-semibold mt-0.5" style={{ color: selectedProbe.color }}>
-            {val === undefined
-              ? '—'
-              : selectedProbe.kind === 'voltage'
-              ? formatVoltage(val)
-              : formatCurrent(val)}
-          </div>
-        </div>
+        {(() => {
+          const stats = computeProbeStats(scopeSamples, selectedProbe.id);
+          const fmt = selectedProbe.kind === 'voltage' ? formatVoltage : formatCurrent;
+          return (
+            <div className="bg-slate-50 dark:bg-[#0B0E14] p-3 rounded border border-slate-200 dark:border-slate-800 font-mono space-y-2">
+              <div>
+                <div className="text-[10px] text-slate-400">Instantaneous Reading</div>
+                <div className="text-lg font-semibold mt-0.5" style={{ color: selectedProbe.color }}>
+                  {val === undefined ? '—' : fmt(val)}
+                </div>
+              </div>
+              {stats && (
+                <div className="grid grid-cols-3 gap-1 pt-2 border-t border-slate-200/70 dark:border-slate-800/80 text-[9px] sm:text-[10px] text-slate-500 dark:text-slate-400">
+                  <div className="min-w-0">
+                    <div className="text-slate-400">AVG</div>
+                    <div className="truncate">{fmt(stats.avg)}</div>
+                  </div>
+                  <div className="min-w-0">
+                    <div className="text-slate-400">RMS</div>
+                    <div className="truncate">{fmt(stats.rms)}</div>
+                  </div>
+                  <div className="min-w-0">
+                    <div className="text-slate-400">P-P</div>
+                    <div className="truncate">{fmt(stats.vpp)}</div>
+                  </div>
+                </div>
+              )}
+            </div>
+          );
+        })()}
       </aside>
     );
   }

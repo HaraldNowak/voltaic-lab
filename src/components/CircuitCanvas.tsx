@@ -1389,8 +1389,32 @@ export const CircuitCanvas: React.FC<CircuitCanvasProps> = ({
       dragState.current.allowPanClickSelect
     ) {
       const world = screenToWorld(e.clientX, e.clientY);
+      let hitProbe: string | null = null;
+      for (const p of probes) {
+        let px = p.x;
+        let py = p.y;
+        if (p.kind === 'current' && p.componentId) {
+          const comp = components.find((c) => c.id === p.componentId);
+          if (comp) {
+            px = comp.x;
+            py = comp.y + 22;
+          }
+        }
+        const nearPin = Math.hypot(world.x - px, world.y - py) < 10;
+        const inBadge = world.x >= px + 10 && world.x <= px + 88 && world.y >= py - 30 && world.y <= py - 6;
+        if (nearPin || inBadge) {
+          hitProbe = p.id;
+          break;
+        }
+      }
       const { hitComp, hitWire } = hitTestWorld(world.x, world.y);
-      if (hitComp) {
+      if (hitProbe) {
+        if (e.shiftKey) {
+          onToggleSelectItem('probe', hitProbe);
+        } else {
+          onSelect('probe', hitProbe);
+        }
+      } else if (hitComp) {
         if (e.shiftKey) {
           onToggleSelectItem('component', hitComp);
         } else {
@@ -2043,16 +2067,16 @@ export const CircuitCanvas: React.FC<CircuitCanvasProps> = ({
                 key={p.id}
                 transform={`translate(${px}, ${py})`}
                 opacity={isHidden && !isDelPreview ? 0.55 : 1}
-                pointerEvents={tool === 'select' || tool === 'pan' ? 'auto' : 'none'}
+                pointerEvents={tool === 'select' ? 'auto' : 'none'}
                 className={
-                  tool === 'select' || tool === 'pan'
+                  tool === 'select'
                     ? isDragging
                       ? 'cursor-grabbing'
                       : 'cursor-grab'
                     : undefined
                 }
                 onPointerDown={(e) => {
-                  if (tool !== 'select' && tool !== 'pan') return;
+                  if (tool !== 'select') return;
                   e.stopPropagation();
                   if (e.shiftKey) {
                     onToggleSelectItem('probe', p.id);
