@@ -1192,6 +1192,51 @@ export default function App() {
     [commitCircuit]
   );
 
+  const handleAddWireCurrentProbe = useCallback(
+    (wireId: string, x: number, y: number) => {
+      const rx = Math.round(x);
+      const ry = Math.round(y);
+      commitCircuit((prev) => {
+        const existing = prev.probes.find(
+          (p) =>
+            p.kind === 'current' &&
+            !p.componentId &&
+            p.wireId === wireId &&
+            Math.hypot(p.x - rx, p.y - ry) < 12
+        );
+        if (existing) {
+          return {
+            ...prev,
+            probes: prev.probes.filter((p) => p.id !== existing.id),
+          };
+        }
+        const idx = prev.probes.length;
+        const newProbe: CircuitProbe = {
+          id: uid('probe'),
+          kind: 'current',
+          label: `I(W${idx + 1})`,
+          color: PROBE_COLORS[idx % PROBE_COLORS.length],
+          x: rx,
+          y: ry,
+          wireId,
+          visible: true,
+        };
+        return { ...prev, probes: [...prev.probes, newProbe] };
+      });
+    },
+    [commitCircuit]
+  );
+
+  const handleUpdateProbe = useCallback(
+    (id: string, patch: Partial<CircuitProbe>) => {
+      commitCircuit((prev) => ({
+        ...prev,
+        probes: prev.probes.map((p) => (p.id === id ? { ...p, ...patch } : p)),
+      }));
+    },
+    [commitCircuit]
+  );
+
   const buildSelectionClipboard = useCallback(
     (sel: MultiSelection): CircuitClipboard | null => {
       const cur = circuitRef.current;
@@ -2156,6 +2201,8 @@ export default function App() {
             onSetMomentaryState={handleSetMomentaryState}
             onAddVoltageProbe={handleAddVoltageProbe}
             onAddCurrentProbe={handleAddCurrentProbe}
+            onAddWireCurrentProbe={handleAddWireCurrentProbe}
+            onUpdateProbe={handleUpdateProbe}
             onCancelTool={() => setTool('pan')}
             onToggleSelectTool={() => setTool((prev) => (prev === 'select' ? 'pan' : 'select'))}
             onOpenInspector={() => {
@@ -2204,12 +2251,7 @@ export default function App() {
               onDeleteMany={handleDeleteMany}
               onClearSelection={() => setMultiSelection(EMPTY_SELECTION)}
               onAddCurrentProbe={handleAddCurrentProbe}
-              onUpdateProbe={(id, patch) =>
-                commitCircuit((prev) => ({
-                  ...prev,
-                  probes: prev.probes.map((p) => (p.id === id ? { ...p, ...patch } : p)),
-                }))
-              }
+              onUpdateProbe={handleUpdateProbe}
               onSelectProbe={(id) => setSingleSelection('probe', id)}
               onClose={() => setShowInspector(false)}
             />

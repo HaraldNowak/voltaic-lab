@@ -28,7 +28,15 @@ const VERTICAL_HALF_DIVS = VERTICAL_DIVS / 2;
 
 // Classic 1-2-5 oscilloscope vertical attenuator steps (units per division)
 const V_DIV_STEPS = [0.001, 0.002, 0.005, 0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1, 2, 5, 10, 20, 50, 100, 200];
-const I_DIV_STEPS = [0.0001, 0.0002, 0.0005, 0.001, 0.002, 0.005, 0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1, 2, 5];
+const I_DIV_STEPS = [
+  1e-6, 2e-6, 5e-6,
+  1e-5, 2e-5, 5e-5,
+  1e-4, 2e-4, 5e-4,
+  1e-3, 2e-3, 5e-3,
+  0.01, 0.02, 0.05,
+  0.1, 0.2, 0.5,
+  1, 2, 5,
+];
 
 function findAutoDivStep(steps: number[], maxAbs: number): number {
   const neededPerDiv = Math.max(0, maxAbs * 1.08) / VERTICAL_HALF_DIVS;
@@ -313,7 +321,8 @@ export const Oscilloscope: React.FC<OscilloscopeProps> = ({
           }
         }
         const mid = (minV + maxV) / 2;
-        if (maxV - minV > 1e-4) {
+        const minTrigSpan = visibleProbes[0].kind === 'current' ? 1e-7 : 1e-4;
+        if (maxV - minV > minTrigSpan) {
           const maxTriggerTime = latestTime - timeWindowSec;
           const minTriggerTime = latestTime - timeWindowSec * 2.5;
           for (let i = samples.length - 1; i >= 1; i--) {
@@ -362,7 +371,7 @@ export const Oscilloscope: React.FC<OscilloscopeProps> = ({
             if (v > maxAbs) maxAbs = v;
           }
         }
-        const minAbs = kind === 'voltage' ? 0.05 : 0.0005;
+        const minAbs = kind === 'voltage' ? 0.05 : 1e-6;
         return findAutoDivStep(steps, Math.max(minAbs, maxAbs));
       };
 
@@ -439,7 +448,7 @@ export const Oscilloscope: React.FC<OscilloscopeProps> = ({
           const coupled = raw - offset;
           const fmt = p.kind === 'voltage' ? formatVoltage : formatCurrent;
           const dcNote =
-            acCoupling && Math.abs(offset) > (p.kind === 'voltage' ? 1e-3 : 1e-6)
+            acCoupling && Math.abs(offset) > (p.kind === 'voltage' ? 1e-3 : 1e-7)
               ? ` (DC ${fmt(offset)})`
               : '';
           lines.push(`${p.label}: ${fmt(coupled)}${dcNote}`);
@@ -1116,7 +1125,7 @@ export const Oscilloscope: React.FC<OscilloscopeProps> = ({
             if (hasVisibleCurrent) {
               setManualIDiv((cur) => {
                 const idx = I_DIV_STEPS.indexOf(cur);
-                const nextIdx = Math.max(0, Math.min(I_DIV_STEPS.length - 1, (idx === -1 ? 7 : idx) + dir));
+                const nextIdx = Math.max(0, Math.min(I_DIV_STEPS.length - 1, (idx === -1 ? 13 : idx) + dir));
                 return I_DIV_STEPS[nextIdx];
               });
             }

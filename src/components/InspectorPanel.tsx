@@ -1312,6 +1312,33 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
           </div>
         </div>
 
+        <div>
+          <label className="block text-[11px] text-slate-500 dark:text-slate-400 mb-1.5">
+            Oscilloscope Trace
+          </label>
+          <button
+            type="button"
+            onClick={() => onUpdateProbe(selectedProbe.id, { visible: !selectedProbe.visible })}
+            className={`w-full px-3 py-2 rounded border text-xs font-medium flex items-center justify-center gap-2 transition-colors ${
+              selectedProbe.visible
+                ? 'border-cyan-500/50 bg-cyan-500/10 text-cyan-700 dark:text-cyan-300 hover:bg-cyan-500/20'
+                : 'border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-[#0B0E14] text-slate-500 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800'
+            }`}
+          >
+            {selectedProbe.visible ? (
+              <>
+                <Eye className="w-3.5 h-3.5" />
+                <span>Trace Visible</span>
+              </>
+            ) : (
+              <>
+                <EyeOff className="w-3.5 h-3.5" />
+                <span>Trace Hidden</span>
+              </>
+            )}
+          </button>
+        </div>
+
         <div className="bg-slate-50 dark:bg-[#0B0E14] p-3 rounded border border-slate-200 dark:border-slate-800 font-mono">
           <div className="text-[10px] text-slate-400">Instantaneous Reading</div>
           <div className="text-lg font-semibold mt-0.5" style={{ color: selectedProbe.color }}>

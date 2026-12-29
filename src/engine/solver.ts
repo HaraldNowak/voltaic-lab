@@ -7,6 +7,7 @@ import {
   WaveformType,
 } from '../types/circuit';
 import { getComponentTerminals, LED_VF_MAP } from './components';
+import { computeWireCurrents, wireCurrentCanonicalSign } from './wireCurrents';
 
 interface Netlist {
   nodeCount: number; // number of non-ground nodes (1..nodeCount)
@@ -1519,6 +1520,7 @@ export function stepSimulation(
 
   // Evaluate probes
   const probeValues: Record<string, number> = {};
+  let cachedWireCurrents: Map<string, number> | null = null;
   for (const probe of probes) {
     if (probe.kind === 'voltage') {
       const k = coordKey(probe.x, probe.y);
@@ -1547,6 +1549,19 @@ export function stepSimulation(
       } else {
         probeValues[probe.id] = 0;
       }
+    } else if (probe.kind === 'current') {
+      if (!cachedWireCurrents) {
+        cachedWireCurrents = computeWireCurrents(components, wires, { componentData });
+      }
+      let targetWireId =
+        probe.wireId && wires.some((w) => w.id === probe.wireId) ? probe.wireId : undefined;
+      if (!targetWireId) {
+        const hit = wires.find((w) => pointOnSegment(probe.x, probe.y, w.x1, w.y1, w.x2, w.y2));
+        targetWireId = hit?.id;
+      }
+      const targetWire = targetWireId ? wires.find((w) => w.id === targetWireId) : undefined;
+      const rawCurrent = targetWire ? (cachedWireCurrents.get(targetWire.id) ?? 0) : 0;
+      probeValues[probe.id] = targetWire ? rawCurrent * wireCurrentCanonicalSign(targetWire) : 0;
     }
   }
 

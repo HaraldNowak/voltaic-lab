@@ -9,6 +9,7 @@ import {
   SimulationSnapshot,
 } from '../types/circuit';
 import { COMPONENT_CATALOG, getComponentTerminals, GRID_SIZE, snapToGrid } from '../engine/components';
+import { computeWireCurrents, findNearestWirePoint, wireCurrentCanonicalSign } from '../engine/wireCurrents';
 import { formatCurrent, formatPower, formatVoltage } from '../engine/units';
 import { SchematicSymbol, SchematicSymbolBody } from './SchematicSymbol';
 import {
@@ -17,6 +18,7 @@ import {
   ZoomOut,
   Activity,
   Eye,
+  EyeOff,
   SlidersHorizontal,
   MousePointer,
   RotateCw,
@@ -68,6 +70,8 @@ interface CircuitCanvasProps {
   onSetMomentaryState?: (id: string, closed: boolean) => void;
   onAddVoltageProbe: (x: number, y: number) => void;
   onAddCurrentProbe: (componentId: string) => void;
+  onAddWireCurrentProbe?: (wireId: string, x: number, y: number) => void;
+  onUpdateProbe?: (id: string, patch: Partial<CircuitProbe>) => void;
   onCancelTool: () => void;
   onToggleSelectTool?: () => void;
   onOpenInspector?: () => void;
@@ -274,97 +278,6 @@ function coordKey(x: number, y: number) {
   return `${Math.round(x)},${Math.round(y)}`;
 }
 
-// Compute physically accurate wire segment currents via tiny KCL Laplacian solve per net
-function computeWireCurrents(
-  components: CircuitComponent[],
-  wires: CircuitWire[],
-  snapshot: SimulationSnapshot | null
-): Map<string, number> {
-  const result = new Map<string, number>();
-  if (!snapshot || wires.length === 0) return result;
-
-  // Map coordKey -> injected current into wire network (negative of terminalCurrent entering component)
-  const injected = new Map<string, number>();
-  for (const c of components) {
-    const tel = snapshot.componentData[c.id];
-    if (!tel) continue;
-    const terms = getComponentTerminals(c);
-    terms.forEach((t, idx) => {
-      const k = coordKey(t.x, t.y);
-      const ic = tel.terminalCurrents[idx] ?? 0;
-      injected.set(k, (injected.get(k) ?? 0) - ic);
-    });
-  }
-
-  // Build adjacency for wire vertices
-  const adj = new Map<string, Array<{ to: string; wire: CircuitWire; dir: 1 | -1; len: number }>>();
-  const addEdge = (from: string, to: string, wire: CircuitWire, dir: 1 | -1, len: number) => {
-    if (!adj.has(from)) adj.set(from, []);
-    adj.get(from)!.push({ to, wire, dir, len });
-  };
-
-  for (const w of wires) {
-    const k1 = coordKey(w.x1, w.y1);
-    const k2 = coordKey(w.x2, w.y2);
-    if (k1 === k2) continue;
-    const len = Math.max(1, Math.hypot(w.x2 - w.x1, w.y2 - w.y1) / GRID_SIZE);
-    addEdge(k1, k2, w, 1, len);
-    addEdge(k2, k1, w, -1, len);
-  }
-
-  const visited = new Set<string>();
-  for (const startKey of adj.keys()) {
-    if (visited.has(startKey)) continue;
-    // BFS connected component of wires
-    const nodes: string[] = [];
-    const queue = [startKey];
-    visited.add(startKey);
-    while (queue.length > 0) {
-      const cur = queue.shift()!;
-      nodes.push(cur);
-      for (const e of adj.get(cur) ?? []) {
-        if (!visited.has(e.to)) {
-          visited.add(e.to);
-          queue.push(e.to);
-        }
-      }
-    }
-
-    // Fast iterative Gauss-Seidel relaxation on tiny wire tree/mesh (15 sweeps is plenty)
-    const phi = new Map<string, number>();
-    nodes.forEach((n) => phi.set(n, 0));
-    const ref = nodes[0];
-
-    for (let sweep = 0; sweep < 20; sweep++) {
-      for (const n of nodes) {
-        if (n === ref) continue;
-        const edges = adj.get(n) ?? [];
-        let sumGPhi = injected.get(n) ?? 0;
-        let sumG = 0;
-        for (const e of edges) {
-          const g = 1 / e.len;
-          sumG += g;
-          sumGPhi += g * (phi.get(e.to) ?? 0);
-        }
-        if (sumG > 0) {
-          phi.set(n, sumGPhi / sumG);
-        }
-      }
-    }
-
-    for (const n of nodes) {
-      for (const e of adj.get(n) ?? []) {
-        if (e.dir === 1) {
-          const i = ((phi.get(n) ?? 0) - (phi.get(e.to) ?? 0)) / e.len;
-          result.set(e.wire.id, i);
-        }
-      }
-    }
-  }
-
-  return result;
-}
-
 function getVoltageStroke(v: number | undefined, isDark: boolean): string {
   if (v === undefined || !Number.isFinite(v)) {
     return isDark ? '#475569' : '#64748B';
@@ -418,6 +331,8 @@ export const CircuitCanvas: React.FC<CircuitCanvasProps> = ({
   onSetMomentaryState,
   onAddVoltageProbe,
   onAddCurrentProbe,
+  onAddWireCurrentProbe,
+  onUpdateProbe,
   onCancelTool,
   onToggleSelectTool,
   onOpenInspector,
@@ -470,13 +385,33 @@ export const CircuitCanvas: React.FC<CircuitCanvasProps> = ({
     };
   }, [lasso, components, wires, probes]);
 
+  const [draggingProbe, setDraggingProbe] = useState<{
+    id: string;
+    x: number;
+    y: number;
+    snapKind: 'none' | 'terminal' | 'wire' | 'comp';
+    snapWireId?: string;
+    snapCompId?: string;
+  } | null>(null);
+  const [touchGuide, setTouchGuide] = useState<{
+    x: number;
+    y: number;
+    targetX: number;
+    targetY: number;
+  } | null>(null);
+
+  const TOUCH_PROBE_OFFSET_PX = 56;
+
   const dragState = useRef<{
-    mode: 'none' | 'pan' | 'comp' | 'wire' | 'multi' | 'lasso' | 'push_btn';
+    mode: 'none' | 'pan' | 'comp' | 'wire' | 'probe' | 'place_probe' | 'multi' | 'lasso' | 'push_btn';
     startScreenX: number;
     startScreenY: number;
     origX: number;
     origY: number;
     compId?: string;
+    probeId?: string;
+    probeKind?: 'voltage' | 'current';
+    isTouch?: boolean;
     btnRestClosed?: boolean;
     btnDownAt?: number;
     btnPointerId?: number;
@@ -810,6 +745,9 @@ export const CircuitCanvas: React.FC<CircuitCanvasProps> = ({
       const midX = (pts[0].x + pts[1].x) / 2 - (rect?.left ?? 0);
       const midY = (pts[0].y + pts[1].y) / 2 - (rect?.top ?? 0);
       dragState.current.mode = 'none';
+      dragState.current.isTouch = false;
+      setTouchGuide(null);
+      setDraggingProbe(null);
       pinchState.current = {
         startDist: dist,
         startMidX: midX,
@@ -911,16 +849,80 @@ export const CircuitCanvas: React.FC<CircuitCanvasProps> = ({
 
     // Voltage Probe mode
     if (tool === 'probe_v') {
+      if (e.pointerType === 'touch') {
+        const target = screenToWorld(e.clientX, e.clientY - TOUCH_PROBE_OFFSET_PX);
+        const tx = snapToGrid(target.x);
+        const ty = snapToGrid(target.y);
+        setCursorWorld({ x: target.x, y: target.y, snappedX: tx, snappedY: ty });
+        setTouchGuide({ x: world.x, y: world.y, targetX: tx, targetY: ty });
+        dragState.current = {
+          mode: 'place_probe',
+          probeKind: 'voltage',
+          isTouch: true,
+          startScreenX: e.clientX,
+          startScreenY: e.clientY,
+          origX: world.x,
+          origY: world.y,
+          moved: false,
+        };
+        try {
+          e.currentTarget.setPointerCapture?.(e.pointerId);
+        } catch {
+          // ignore pointer capture issues
+        }
+        return;
+      }
       onAddVoltageProbe(sx, sy);
       return;
     }
 
     const { hitComp, hitWire } = hitTestWorld(world.x, world.y);
 
-    // Current Probe mode
+    // Current Probe mode: attach to a component OR any point along a wire
     if (tool === 'probe_i') {
+      if (e.pointerType === 'touch') {
+        const target = screenToWorld(e.clientX, e.clientY - TOUCH_PROBE_OFFSET_PX);
+        const tx = snapToGrid(target.x);
+        const ty = snapToGrid(target.y);
+        const targetHit = hitTestWorld(target.x, target.y);
+        const targetComp = targetHit.hitComp
+          ? components.find((c) => c.id === targetHit.hitComp && c.type !== 'ground') ?? null
+          : null;
+        setHoveredCompId(targetComp ? targetComp.id : null);
+        const wireMatch = !targetComp
+          ? findNearestWirePoint(target.x, target.y, wires, 14, true)
+          : null;
+        setCursorWorld({ x: target.x, y: target.y, snappedX: tx, snappedY: ty });
+        setTouchGuide({
+          x: world.x,
+          y: world.y,
+          targetX: targetComp ? targetComp.x : wireMatch ? wireMatch.x : target.x,
+          targetY: targetComp ? targetComp.y + 22 : wireMatch ? wireMatch.y : target.y,
+        });
+        dragState.current = {
+          mode: 'place_probe',
+          probeKind: 'current',
+          isTouch: true,
+          startScreenX: e.clientX,
+          startScreenY: e.clientY,
+          origX: world.x,
+          origY: world.y,
+          moved: false,
+        };
+        try {
+          e.currentTarget.setPointerCapture?.(e.pointerId);
+        } catch {
+          // ignore pointer capture issues
+        }
+        return;
+      }
       if (hitComp) {
         onAddCurrentProbe(hitComp);
+      } else if (onAddWireCurrentProbe) {
+        const wireMatch = findNearestWirePoint(world.x, world.y, wires, 14, true);
+        if (wireMatch) {
+          onAddWireCurrentProbe(wireMatch.wire.id, wireMatch.x, wireMatch.y);
+        }
       }
       return;
     }
@@ -1092,6 +1094,32 @@ export const CircuitCanvas: React.FC<CircuitCanvasProps> = ({
     }
 
     const world = screenToWorld(e.clientX, e.clientY);
+    if (dragState.current.mode === 'place_probe' && dragState.current.probeKind) {
+      const target = screenToWorld(e.clientX, e.clientY - TOUCH_PROBE_OFFSET_PX);
+      const tx = snapToGrid(target.x);
+      const ty = snapToGrid(target.y);
+      setCursorWorld({ x: target.x, y: target.y, snappedX: tx, snappedY: ty });
+      if (dragState.current.probeKind === 'current') {
+        const targetHit = hitTestWorld(target.x, target.y);
+        const targetComp = targetHit.hitComp
+          ? components.find((c) => c.id === targetHit.hitComp && c.type !== 'ground') ?? null
+          : null;
+        setHoveredCompId(targetComp ? targetComp.id : null);
+        const wireMatch = !targetComp
+          ? findNearestWirePoint(target.x, target.y, wires, 14, true)
+          : null;
+        setTouchGuide({
+          x: world.x,
+          y: world.y,
+          targetX: targetComp ? targetComp.x : wireMatch ? wireMatch.x : target.x,
+          targetY: targetComp ? targetComp.y + 22 : wireMatch ? wireMatch.y : target.y,
+        });
+      } else {
+        setHoveredCompId(null);
+        setTouchGuide({ x: world.x, y: world.y, targetX: tx, targetY: ty });
+      }
+      return;
+    }
     const sx = snapToGrid(world.x);
     const sy = snapToGrid(world.y);
     setCursorWorld({ x: world.x, y: world.y, snappedX: sx, snappedY: sy });
@@ -1152,6 +1180,111 @@ export const CircuitCanvas: React.FC<CircuitCanvasProps> = ({
       } else {
         if (Math.abs(dx) > 3) dragState.current.moved = true;
         onMoveWire(dragState.current.wireId, snapToGrid(dragState.current.origX + dx));
+      }
+      return;
+    }
+
+    if (dragState.current.mode === 'probe' && dragState.current.probeId && dragState.current.probeKind) {
+      const screenDx = e.clientX - dragState.current.startScreenX;
+      const screenDy = e.clientY - dragState.current.startScreenY;
+      if (Math.hypot(screenDx, screenDy) > 3) dragState.current.moved = true;
+      if (dragState.current.isTouch && !dragState.current.moved) return;
+      const dx = screenDx / zoom;
+      const dy = screenDy / zoom;
+      const rawX = dragState.current.isTouch ? world.x : dragState.current.origX + dx;
+      const rawY = dragState.current.isTouch
+        ? world.y - TOUCH_PROBE_OFFSET_PX / zoom
+        : dragState.current.origY + dy;
+
+      let guideTargetX = snapToGrid(rawX);
+      let guideTargetY = snapToGrid(rawY);
+
+      if (dragState.current.probeKind === 'voltage') {
+        let snapTerm: { x: number; y: number } | null = null;
+        let bestDist = 14;
+        for (const t of allTerminals) {
+          const d = Math.hypot(rawX - t.x, rawY - t.y);
+          if (d < bestDist) {
+            bestDist = d;
+            snapTerm = { x: t.x, y: t.y };
+          }
+        }
+        if (snapTerm) {
+          guideTargetX = snapTerm.x;
+          guideTargetY = snapTerm.y;
+          setDraggingProbe({
+            id: dragState.current.probeId,
+            x: snapTerm.x,
+            y: snapTerm.y,
+            snapKind: 'terminal',
+          });
+        } else {
+          const wireMatch = findNearestWirePoint(rawX, rawY, wires, 14, true);
+          if (wireMatch) {
+            guideTargetX = wireMatch.x;
+            guideTargetY = wireMatch.y;
+            setDraggingProbe({
+              id: dragState.current.probeId,
+              x: wireMatch.x,
+              y: wireMatch.y,
+              snapKind: 'wire',
+              snapWireId: wireMatch.wire.id,
+            });
+          } else {
+            setDraggingProbe({
+              id: dragState.current.probeId,
+              x: guideTargetX,
+              y: guideTargetY,
+              snapKind: 'none',
+            });
+          }
+        }
+      } else {
+        // Current probe: snap to non-ground component body if right over it, else any wire point, else detach
+        let snapComp: CircuitComponent | null = null;
+        let bestCompDist = 22;
+        for (const c of components) {
+          if (c.type === 'ground') continue;
+          const d = Math.hypot(rawX - c.x, rawY - (c.y + 10));
+          if (d < bestCompDist) {
+            bestCompDist = d;
+            snapComp = c;
+          }
+        }
+        if (snapComp) {
+          guideTargetX = snapComp.x;
+          guideTargetY = snapComp.y + 22;
+          setDraggingProbe({
+            id: dragState.current.probeId,
+            x: guideTargetX,
+            y: guideTargetY,
+            snapKind: 'comp',
+            snapCompId: snapComp.id,
+          });
+        } else {
+          const wireMatch = findNearestWirePoint(rawX, rawY, wires, 14, true);
+          if (wireMatch) {
+            guideTargetX = wireMatch.x;
+            guideTargetY = wireMatch.y;
+            setDraggingProbe({
+              id: dragState.current.probeId,
+              x: wireMatch.x,
+              y: wireMatch.y,
+              snapKind: 'wire',
+              snapWireId: wireMatch.wire.id,
+            });
+          } else {
+            setDraggingProbe({
+              id: dragState.current.probeId,
+              x: guideTargetX,
+              y: guideTargetY,
+              snapKind: 'none',
+            });
+          }
+        }
+      }
+      if (dragState.current.isTouch) {
+        setTouchGuide({ x: world.x, y: world.y, targetX: guideTargetX, targetY: guideTargetY });
       }
       return;
     }
@@ -1291,7 +1424,88 @@ export const CircuitCanvas: React.FC<CircuitCanvasProps> = ({
     if (dragState.current.mode === 'wire' && dragState.current.wireId) {
       onMoveWireEnd?.(dragState.current.wireId, dragState.current.moved);
     }
+    if (dragState.current.mode === 'place_probe' && dragState.current.probeKind) {
+      const probeKind = dragState.current.probeKind;
+      const target = screenToWorld(e.clientX, e.clientY - TOUCH_PROBE_OFFSET_PX);
+      setTouchGuide(null);
+      setCursorWorld(null);
+      setHoveredCompId(null);
+      if (e.type !== 'pointercancel') {
+        if (probeKind === 'voltage') {
+          onAddVoltageProbe(snapToGrid(target.x), snapToGrid(target.y));
+        } else {
+          const { hitComp } = hitTestWorld(target.x, target.y);
+          if (hitComp) {
+            onAddCurrentProbe(hitComp);
+          } else if (onAddWireCurrentProbe) {
+            const wireMatch = findNearestWirePoint(target.x, target.y, wires, 14, true);
+            if (wireMatch) {
+              onAddWireCurrentProbe(wireMatch.wire.id, wireMatch.x, wireMatch.y);
+            }
+          }
+        }
+      }
+    }
+    if (dragState.current.mode === 'probe' && dragState.current.probeId) {
+      const probeId = dragState.current.probeId;
+      const probeKind = dragState.current.probeKind;
+      const moved = dragState.current.moved;
+      const dp = draggingProbe;
+      setDraggingProbe(null);
+      setTouchGuide(null);
+      if (e.type !== 'pointercancel' && moved && dp && onUpdateProbe) {
+        const origProbe = probes.find((p) => p.id === probeId);
+        if (probeKind === 'voltage') {
+          onUpdateProbe(probeId, {
+            x: Math.round(dp.x),
+            y: Math.round(dp.y),
+            componentId: undefined,
+            wireId: undefined,
+            terminalIndex: undefined,
+          });
+        } else if (dp.snapKind === 'comp' && dp.snapCompId) {
+          const comp = components.find((c) => c.id === dp.snapCompId);
+          const autoLabel =
+            origProbe && /^I\(.*\)$/.test(origProbe.label) && comp
+              ? `I(${comp.label})`
+              : origProbe?.label;
+          onUpdateProbe(probeId, {
+            x: comp ? comp.x : Math.round(dp.x),
+            y: comp ? comp.y : Math.round(dp.y),
+            componentId: dp.snapCompId,
+            wireId: undefined,
+            terminalIndex: undefined,
+            ...(autoLabel ? { label: autoLabel } : {}),
+          });
+        } else if (dp.snapKind === 'wire' && dp.snapWireId) {
+          const isAutoLabel = origProbe && /^I\((?!W\d+\)).*\)$/.test(origProbe.label);
+          const nextLabel = isAutoLabel
+            ? `I(W${probes.findIndex((p) => p.id === probeId) + 1})`
+            : origProbe?.label;
+          onUpdateProbe(probeId, {
+            x: Math.round(dp.x),
+            y: Math.round(dp.y),
+            componentId: undefined,
+            wireId: dp.snapWireId,
+            terminalIndex: undefined,
+            ...(nextLabel ? { label: nextLabel } : {}),
+          });
+        } else {
+          // Detached into empty space
+          onUpdateProbe(probeId, {
+            x: Math.round(dp.x),
+            y: Math.round(dp.y),
+            componentId: undefined,
+            wireId: undefined,
+            terminalIndex: undefined,
+          });
+        }
+      }
+    }
     dragState.current.mode = 'none';
+    dragState.current.probeId = undefined;
+    dragState.current.probeKind = undefined;
+    dragState.current.isTouch = false;
     dragState.current.allowPanClickSelect = false;
   };
 
@@ -1371,6 +1585,7 @@ export const CircuitCanvas: React.FC<CircuitCanvasProps> = ({
       onPointerMove={handlePointerMove}
       onPointerUp={handlePointerUp}
       onPointerCancel={handlePointerUp}
+      onPointerLeave={() => setCursorWorld(null)}
       onContextMenu={(e) => e.preventDefault()}
       onDragOver={(e) => e.preventDefault()}
       onDrop={handleDrop}
@@ -1626,11 +1841,185 @@ export const CircuitCanvas: React.FC<CircuitCanvasProps> = ({
             </g>
           )}
 
+          {/* Subtle touch guide from finger contact point up to offset probe tip */}
+          {touchGuide && (
+            <g pointerEvents="none" opacity={0.6}>
+              <line
+                x1={touchGuide.x}
+                y1={touchGuide.y}
+                x2={touchGuide.targetX}
+                y2={touchGuide.targetY}
+                stroke={isDark ? '#94A3B8' : '#475569'}
+                strokeWidth={1.25}
+                strokeDasharray="3 3"
+                vectorEffect="non-scaling-stroke"
+              />
+              <circle
+                cx={touchGuide.x}
+                cy={touchGuide.y}
+                r={5 / zoom}
+                fill={isDark ? 'rgba(148, 163, 184, 0.25)' : 'rgba(71, 85, 105, 0.18)'}
+                stroke={isDark ? '#94A3B8' : '#475569'}
+                strokeWidth={1}
+                vectorEffect="non-scaling-stroke"
+              />
+            </g>
+          )}
+
+          {/* Voltage Probe cursor-following symbol */}
+          {tool === 'probe_v' &&
+            cursorWorld &&
+            (() => {
+              const nearTerm = allTerminals.some(
+                (t) => Math.hypot(cursorWorld.snappedX - t.x, cursorWorld.snappedY - t.y) < 5
+              );
+              const wireMatch = !nearTerm
+                ? findNearestWirePoint(cursorWorld.x, cursorWorld.y, wires, 14, true)
+                : null;
+              const isSnapped = nearTerm || Boolean(wireMatch);
+              const gx = cursorWorld.snappedX;
+              const gy = cursorWorld.snappedY;
+              const accent = isSnapped ? '#22D3EE' : '#06B6D4';
+              return (
+                <g transform={`translate(${gx}, ${gy})`} pointerEvents="none">
+                  {isSnapped && (
+                    <circle
+                      cx={0}
+                      cy={0}
+                      r={8}
+                      fill="none"
+                      stroke={accent}
+                      strokeWidth={1.6}
+                      opacity={0.85}
+                    />
+                  )}
+                  <circle cx={0} cy={0} r={3} fill={accent} />
+                  {/* Angled multimeter probe body pointing directly at (0,0) */}
+                  <polygon
+                    points="0,0 7,-4 4,-7"
+                    fill={accent}
+                  />
+                  <line
+                    x1={5.5}
+                    y1={-5.5}
+                    x2={18}
+                    y2={-18}
+                    stroke={accent}
+                    strokeWidth={3.2}
+                    strokeLinecap="round"
+                  />
+                  <line
+                    x1={5.5}
+                    y1={-5.5}
+                    x2={18}
+                    y2={-18}
+                    stroke={isDark ? '#0B0E14' : '#FFFFFF'}
+                    strokeWidth={1.2}
+                    strokeLinecap="round"
+                    opacity={0.35}
+                  />
+                  <rect
+                    x={19}
+                    y={-30}
+                    width={18}
+                    height={16}
+                    rx={3.5}
+                    fill={isDark ? 'rgba(17, 22, 34, 0.92)' : 'rgba(255, 255, 255, 0.94)'}
+                    stroke={accent}
+                    strokeWidth={1.4}
+                  />
+                  <text
+                    x={28}
+                    y={-18.5}
+                    textAnchor="middle"
+                    fill={accent}
+                    className="font-mono text-[10px] font-bold"
+                  >
+                    V
+                  </text>
+                </g>
+              );
+            })()}
+
+          {/* Current Probe cursor-following clamp symbol & snap preview */}
+          {tool === 'probe_i' &&
+            cursorWorld &&
+            (() => {
+              const targetComp =
+                hoveredComp && hoveredComp.type !== 'ground' ? hoveredComp : null;
+              const wireMatch = !targetComp
+                ? findNearestWirePoint(cursorWorld.x, cursorWorld.y, wires, 14, true)
+                : null;
+              const isSnapped = Boolean(targetComp) || Boolean(wireMatch);
+              const gx = targetComp ? targetComp.x : wireMatch ? wireMatch.x : cursorWorld.x;
+              const gy = targetComp ? targetComp.y + 22 : wireMatch ? wireMatch.y : cursorWorld.y;
+              const accent = isSnapped ? '#10B981' : '#F59E0B';
+              return (
+                <g transform={`translate(${gx}, ${gy})`} pointerEvents="none">
+                  {isSnapped && (
+                    <circle
+                      cx={0}
+                      cy={0}
+                      r={10}
+                      fill="none"
+                      stroke={accent}
+                      strokeWidth={1.5}
+                      opacity={0.7}
+                    />
+                  )}
+                  {/* Clamp-jaw current sensor ring centered on attach point */}
+                  <circle
+                    cx={0}
+                    cy={0}
+                    r={6}
+                    fill="none"
+                    stroke={accent}
+                    strokeWidth={2}
+                    strokeDasharray="13 4"
+                    transform="rotate(-45)"
+                  />
+                  <circle cx={0} cy={0} r={2.4} fill={accent} />
+                  <line
+                    x1={4.5}
+                    y1={-4.5}
+                    x2={14}
+                    y2={-14}
+                    stroke={accent}
+                    strokeWidth={2}
+                    strokeLinecap="round"
+                  />
+                  <rect
+                    x={14}
+                    y={-28}
+                    width={18}
+                    height={16}
+                    rx={3.5}
+                    fill={isDark ? 'rgba(17, 22, 34, 0.92)' : 'rgba(255, 255, 255, 0.94)'}
+                    stroke={accent}
+                    strokeWidth={1.4}
+                  />
+                  <text
+                    x={23}
+                    y={-16.5}
+                    textAnchor="middle"
+                    fill={accent}
+                    className="font-mono text-[10px] font-bold"
+                  >
+                    I
+                  </text>
+                </g>
+              );
+            })()}
+
           {/* Attached Probes on Schematic */}
           {probes.map((p) => {
+            const isDragging = draggingProbe?.id === p.id;
             let px = p.x;
             let py = p.y;
-            if (p.kind === 'current' && p.componentId) {
+            if (isDragging && draggingProbe) {
+              px = draggingProbe.x;
+              py = draggingProbe.y;
+            } else if (p.kind === 'current' && p.componentId) {
               const comp = components.find((c) => c.id === p.componentId);
               if (comp) {
                 px = comp.x;
@@ -1646,25 +2035,89 @@ export const CircuitCanvas: React.FC<CircuitCanvasProps> = ({
                 : formatCurrent(val);
             const isDelPreview = deletePreview.probeIds.has(p.id);
             const isSel = selectedProbeIds.has(p.id);
+            const isHidden = !p.visible;
+            const showSnapRing = isDragging && draggingProbe.snapKind !== 'none';
 
             return (
               <g
                 key={p.id}
                 transform={`translate(${px}, ${py})`}
+                opacity={isHidden && !isDelPreview ? 0.55 : 1}
                 pointerEvents={tool === 'select' || tool === 'pan' ? 'auto' : 'none'}
-                className={tool === 'select' || tool === 'pan' ? 'cursor-pointer' : undefined}
+                className={
+                  tool === 'select' || tool === 'pan'
+                    ? isDragging
+                      ? 'cursor-grabbing'
+                      : 'cursor-grab'
+                    : undefined
+                }
                 onPointerDown={(e) => {
                   if (tool !== 'select' && tool !== 'pan') return;
                   e.stopPropagation();
                   if (e.shiftKey) {
                     onToggleSelectItem('probe', p.id);
-                  } else {
-                    onSelect('probe', p.id);
+                    return;
+                  }
+                  onSelect('probe', p.id);
+                  dragState.current = {
+                    mode: 'probe',
+                    probeId: p.id,
+                    probeKind: p.kind,
+                    isTouch: e.pointerType === 'touch',
+                    startScreenX: e.clientX,
+                    startScreenY: e.clientY,
+                    origX: px,
+                    origY: py,
+                    moved: false,
+                  };
+                  try {
+                    containerRef.current?.setPointerCapture?.(e.pointerId);
+                  } catch {
+                    // ignore pointer capture issues
                   }
                 }}
               >
+                {showSnapRing && (
+                  <circle
+                    cx={0}
+                    cy={0}
+                    r={8}
+                    fill="none"
+                    stroke="#10B981"
+                    strokeWidth={1.6}
+                    opacity={0.9}
+                    pointerEvents="none"
+                  />
+                )}
                 <line x1={0} y1={0} x2={12} y2={-14} stroke={isDelPreview ? '#F43F5E' : p.color} strokeWidth={1.5} />
-                <circle cx={0} cy={0} r={3.5} fill={isDelPreview ? '#F43F5E' : p.color} />
+                {(() => {
+                  if (p.kind !== 'current' || p.componentId) {
+                    return <circle cx={0} cy={0} r={3.5} fill={isDelPreview ? '#F43F5E' : p.color} />;
+                  }
+                  const targetWire =
+                    (isDragging && draggingProbe?.snapWireId
+                      ? wires.find((w) => w.id === draggingProbe.snapWireId)
+                      : undefined) ??
+                    (p.wireId ? wires.find((w) => w.id === p.wireId) : undefined) ??
+                    findNearestWirePoint(px, py, wires, 2, false)?.wire;
+                  if (!targetWire) {
+                    return <circle cx={0} cy={0} r={3.5} fill={isDelPreview ? '#F43F5E' : p.color} />;
+                  }
+                  const sgn = wireCurrentCanonicalSign(targetWire);
+                  const angleDeg =
+                    (Math.atan2((targetWire.y2 - targetWire.y1) * sgn, (targetWire.x2 - targetWire.x1) * sgn) * 180) /
+                    Math.PI;
+                  return (
+                    <g transform={`rotate(${angleDeg})`}>
+                      <polygon
+                        points="5.5,0 -3.5,-3.8 -3.5,3.8"
+                        fill={isDelPreview ? '#F43F5E' : p.color}
+                        stroke={isDark ? '#0B0E14' : '#FFFFFF'}
+                        strokeWidth={0.8}
+                      />
+                    </g>
+                  );
+                })()}
                 <rect
                   x={12}
                   y={-28}
@@ -1674,6 +2127,7 @@ export const CircuitCanvas: React.FC<CircuitCanvasProps> = ({
                   fill={isDelPreview ? (isDark ? 'rgba(136, 19, 55, 0.7)' : 'rgba(255, 228, 230, 0.95)') : isDark ? '#111622' : '#FFFFFF'}
                   stroke={isDelPreview ? '#F43F5E' : isSel ? '#06B6D4' : p.color}
                   strokeWidth={isDelPreview || isSel ? 1.8 : 1.2}
+                  strokeDasharray={isHidden && !isDelPreview ? '3 2' : undefined}
                 />
                 <text
                   x={18}
@@ -2027,6 +2481,78 @@ export const CircuitCanvas: React.FC<CircuitCanvasProps> = ({
           );
         })()}
 
+        {selectedKind === 'probe' && selectedId && multiTotal < 2 && (() => {
+          const selProbe = probes.find((p) => p.id === selectedId);
+          if (!selProbe) return null;
+          return (
+            <div
+              className="pointer-events-auto flex items-center gap-1 bg-white/95 dark:bg-[#111622]/95 border border-slate-200 dark:border-slate-700 rounded-md p-1 shadow-sm backdrop-blur-sm"
+              onPointerDown={(e) => e.stopPropagation()}
+              onPointerUp={(e) => e.stopPropagation()}
+            >
+              <span
+                className="font-mono text-[11px] font-semibold px-1.5 whitespace-nowrap"
+                style={{ color: selProbe.color }}
+              >
+                {selProbe.label}
+              </span>
+              {onUpdateProbe && (
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onUpdateProbe(selProbe.id, { visible: !selProbe.visible });
+                  }}
+                  className={`px-2 py-1 rounded text-[11px] font-semibold flex items-center gap-1 transition-colors whitespace-nowrap ${
+                    selProbe.visible
+                      ? 'bg-cyan-500/15 text-cyan-700 dark:text-cyan-300 hover:bg-cyan-500/25'
+                      : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700'
+                  }`}
+                  title={selProbe.visible ? 'Hide trace on oscilloscope' : 'Show trace on oscilloscope'}
+                >
+                  {selProbe.visible ? (
+                    <>
+                      <EyeOff className="w-3.5 h-3.5" />
+                      <span>Hide trace</span>
+                    </>
+                  ) : (
+                    <>
+                      <Eye className="w-3.5 h-3.5" />
+                      <span>Show trace</span>
+                    </>
+                  )}
+                </button>
+              )}
+              {onOpenInspector && !inspectorOpen && (
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onOpenInspector();
+                  }}
+                  className="lg:hidden p-1.5 rounded text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
+                  title="Edit probe"
+                  aria-label="Edit probe"
+                >
+                  <SlidersHorizontal className="w-3.5 h-3.5" />
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onDeleteItem('probe', selProbe.id);
+                }}
+                className="p-1.5 rounded text-rose-600 dark:text-rose-400 hover:bg-rose-500/15 transition-colors"
+                title="Remove probe"
+                aria-label="Remove probe"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          );
+        })()}
+
         {(hoveredComp || hoveredNodeVoltage !== undefined) && (
           <div className="bg-white/95 dark:bg-[#111622]/95 border border-slate-200 dark:border-slate-700 rounded-md px-3 py-2 text-xs shadow-sm backdrop-blur-sm">
             {hoveredComp ? (
@@ -2076,7 +2602,7 @@ export const CircuitCanvas: React.FC<CircuitCanvasProps> = ({
             : tool === 'probe_v'
             ? 'Click any wire or terminal node to attach a Voltage Probe'
             : tool === 'probe_i'
-            ? 'Click any component to attach a Current Probe'
+            ? 'Click any component or wire point to attach a Current Probe'
             : tool === 'delete'
             ? 'Click to delete · Drag to lasso-delete multiple items'
             : isPlacingComponent

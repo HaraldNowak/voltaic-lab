@@ -129,9 +129,10 @@ export interface CircuitProbe {
   // For voltage probe: coordinate on schematic (attached to nearest node)
   x: number;
   y: number;
-  // For current probe: component ID + optional terminal index
+  // For current probe: component ID + optional terminal index, or wire ID
   componentId?: string;
   terminalIndex?: number;
+  wireId?: string;
   visible: boolean;
 }
 
