@@ -191,8 +191,8 @@ function buildSpiceDefinitions(components: CircuitComponent[]): SpiceDefinitions
           `R_E1 N_E1 0 1G`,
           `B_IP P K I=IF(V(N_E1)>0,(MAX(V(N_E1),0)**${ex})/${kg1},0)`,
           `R_PK P K 1G`,
-          `D_GK G K D_GRID_${subName}`,
-          `.model D_GRID_${subName} D(IS=1E-4 N=3.868)`,
+          `B_IG G K I=IF(V(G,K)>0,IF(V(G,K)>1,1E-4*(EXP(10)*(1+(V(G,K)/0.1-10))-1),1E-4*(EXP(V(G,K)/0.1)-1)),0)`,
+          `R_GK G K 1G`,
           `.ends ${subName}`,
         ];
         subckts.set(subName, lines);
@@ -235,8 +235,8 @@ function buildSpiceDefinitions(components: CircuitComponent[]): SpiceDefinitions
           `B_IG2 G2 K I=IF(V(N_E1)>0,((MAX(V(N_E1),0)**${ex})/${kg2})*(1.6-0.6*(2/PI)*ATAN(MAX(V(P,K),0)/${kvb})),0)`,
           `R_PK P K 1G`,
           `R_G2K G2 K 1G`,
-          `D_GK G1 K D_GRID_${subName}`,
-          `.model D_GRID_${subName} D(IS=1E-4 N=3.868)`,
+          `B_IG1 G1 K I=IF(V(G1,K)>0,IF(V(G1,K)>1,1E-4*(EXP(10)*(1+(V(G1,K)/0.1-10))-1),1E-4*(EXP(V(G1,K)/0.1)-1)),0)`,
+          `R_G1K G1 K 1G`,
           `.ends ${subName}`,
         ];
         subckts.set(subName, lines);
